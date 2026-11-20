@@ -1,0 +1,1057 @@
+// ---------------------------------------------------------------------------
+// FM7 HMI -- ESP32-S3 800x480 RGB touch panel
+//
+// Frame-based UI with slide transitions:
+//   IDLE -> RUN -> DONE            (machine states)
+//   IDLE -> MENU -> PROGRAM SETUP  (EL6-style: program -> cycles -> steps)
+//                -> SETTINGS
+//
+// Programming follows the EL6 Win 2 model: a program is an ordered list of
+// cycles; each cycle is a shared, typed list of steps; each step has outputs
+// (fill / drain / chemical), one end-of-step condition (level or time) and a
+// drum speed. Editing a cycle affects every program that uses it (EL6 rule).
+//
+// Runs standalone from the onboard simulator, and automatically switches to
+// the STM32H563 controller when T_STATUS frames arrive on the UART link
+// (GPIO17 TX / GPIO18 RX -- see common/fm7_link.h for the full wiring map).
+// ---------------------------------------------------------------------------
+#include <Arduino.h>
+#include "board_pins.h"
+#include "fm7_sim.h"
+#include "fm7_link_client.h"
+#include "bc_logo.h"
+
+static LGFX gfx;
+static lgfx::LGFX_Sprite canvas(&gfx);
+static bool useCanvas = true;
+
+static Fm7Sim sim;
+static Fm7LinkClient g_link;
+static bool linkUp = false;
+static Fm7SimView linkView;      // view synthesized from remote status
+
+// Active machine source: remote controller when the link is up, else sim.
+static const Fm7Status  &ST() { return linkUp ? g_link.st : sim.st; }
+static const Fm7SimView &VW() { return linkUp ? linkView : sim.view; }
+static const Fm7ProgramDef &curProgram() {
+  return g_fm7Programs[(ST().program - 1) % kFm7ProgramCount];
+}
+static bool doorLocked() { return ST().flags & FLG_DOOR_LOCKED; }
+static void machineCmd(uint8_t c, uint8_t a = 0) {
+  if (linkUp) g_link.sendCmd(c, a);
+  else sim.command(c, a);
+}
+
+#define FW_VERSION "v0.6"
+
+// ------------------------------------------------------------------ palette
+#define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+
+static const uint16_t COL_BG       = RGB565(14, 18, 28);
+static const uint16_t COL_HEADER   = RGB565(10, 13, 21);
+static const uint16_t COL_PANEL    = RGB565(24, 30, 44);
+static const uint16_t COL_PANEL_HI = RGB565(33, 41, 60);
+static const uint16_t COL_EDGE     = RGB565(52, 63, 88);
+static const uint16_t COL_TEXT     = RGB565(232, 238, 248);
+static const uint16_t COL_DIM      = RGB565(120, 132, 156);
+static const uint16_t COL_ACCENT   = RGB565(64, 156, 255);
+static const uint16_t COL_LOGO     = RGB565(56, 130, 246);
+static const uint16_t COL_GOOD     = RGB565(62, 200, 120);
+static const uint16_t COL_WARN     = RGB565(255, 176, 48);
+static const uint16_t COL_BAD      = RGB565(238, 70, 70);
+static const uint16_t COL_START    = RGB565(36, 160, 92);
+
+// ----------------------------------------------------------------- geometry
+struct Rect { int x, y, w, h; bool contains(int px, int py) const {
+  return px >= x && px < x + w && py >= y && py < y + h; } };
+
+static const int SCR_W = 800, SCR_H = 480, HDR_H = 64;
+
+// header
+static const Rect R_SIMCHIP = {668, 14, 116, 36};
+
+// idle frame
+static const Rect R_I_CARD  = {16, 80, 512, 200};
+static const Rect R_I_PREV  = {16, 292, 120, 64};
+static const Rect R_I_NEXT  = {408, 292, 120, 64};
+static const Rect R_I_START = {560, 80, 224, 276};
+static const Rect R_I_INFO  = {16, 372, 512, 88};
+static const Rect R_I_MENU  = {560, 372, 224, 88};
+
+// run frame
+static const Rect R_R_PILL  = {16, 76, 244, 52};
+static const Rect R_R_TILE0 = {16, 140, 250, 120};
+static const Rect R_R_TILE1 = {282, 140, 250, 120};
+static const Rect R_R_TILE2 = {548, 140, 236, 120};
+static const Rect R_R_BAR   = {16, 274, 768, 24};
+static const Rect R_R_PAUSE = {16, 408, 184, 56};
+static const Rect R_R_STOP  = {208, 408, 184, 56};
+static const Rect R_R_ADV   = {400, 408, 184, 56};
+static const Rect R_R_TIME  = {600, 408, 184, 56};
+
+// done frame
+static const Rect R_D_FINISH = {280, 384, 240, 64};
+
+// shared top bar (menu-style frames)
+static const Rect R_T_BACK  = {16, 76, 110, 54};
+
+// menu frame
+static const Rect R_M_PROG = {16, 160, 380, 200};
+static const Rect R_M_SET  = {404, 160, 380, 200};
+
+// program setup frame
+static const Rect R_P_PREV = {140, 76, 56, 54};
+static const Rect R_P_NEXT = {728, 76, 56, 54};
+static const Rect R_P_SCRUP = {696, 140, 88, 130};
+static const Rect R_P_SCRDN = {696, 278, 88, 130};
+static Rect progRow(int r) { return {16, 140 + r * 54, 668, 50}; }
+static Rect progBtn(int i) { return {16 + i * 155, 414, 148, 56}; }
+static const int PROG_VIS_ROWS = 5;
+
+// cycle / step editor frame
+static const Rect R_C_SPREV = {520, 76, 56, 54};
+static const Rect R_C_SNEXT = {728, 76, 56, 54};
+static Rect cycRow(int i) { return {16, 140 + i * 48, 768, 44}; }
+static const Rect R_C_SADD = {16, 430, 180, 44};
+static const Rect R_C_SDEL = {204, 430, 180, 44};
+
+// settings frame
+static Rect setRow(int i) { return {16, 150 + i * 62, 768, 54}; }
+
+static Rect rowMinus(const Rect &r) { return {r.x + r.w - 172, r.y + 4, 80, r.h - 8}; }
+static Rect rowPlus (const Rect &r) { return {r.x + r.w - 86,  r.y + 4, 80, r.h - 8}; }
+
+// ------------------------------------------------------------------- frames
+enum Frame : int8_t {
+  F_IDLE = 0, F_RUN = 1, F_DONE = 2,
+  F_MENU = 3, F_PROG = 4, F_SETTINGS = 5, F_CYCLE = 6
+};
+
+static int8_t curFrame = F_IDLE, prevFrame = F_IDLE;
+static float  trans = 1.0f;        // 0..1, 1 = settled
+static int8_t transDir = -1;
+static int8_t menuTarget = -1;     // overrides F_IDLE while machine is idle
+
+// ---------------------------------------------------------------- touch ids
+enum : int {
+  ID_START = 0, ID_PAUSE, ID_STOP, ID_ADVANCE, ID_PREV, ID_NEXT, ID_SIM, ID_FINISH,
+  ID_MENU = 8, ID_BACK = 9, ID_M_PROG = 10, ID_M_SET = 11,
+  ID_P_PREV = 12, ID_P_NEXT = 13,
+  ID_SET_BASE = 24,                       // 24..29 settings rows (-,+ pairs)
+  ID_ROW_BASE = 30,                       // 30..34 cycle list rows
+  ID_SCROLL_UP = 35, ID_SCROLL_DN = 36,
+  ID_CYC_PREV = 37, ID_CYC_NEXT = 38, ID_CYC_ADD = 39, ID_CYC_DEL = 40, ID_CYC_EDIT = 41,
+  ID_STEP_PREV = 42, ID_STEP_NEXT = 43,
+  ID_SP_BASE = 44,                        // 44..55 step param rows (-,+ pairs)
+  ID_STEP_ADD = 56, ID_STEP_DEL = 57,
+  ID_COUNT = 58
+};
+static float btnLit[ID_COUNT] = {};
+
+// ----------------------------------------------------------------- settings
+static bool useFahrenheit = true;
+static bool keyBeep = false;            // placeholder, no buzzer fitted
+static int  brightnessPct = 100;
+
+// ----------------------------------------------------- program editor state
+static uint8_t editProg = 0;            // 0-based program being edited
+static int     progSel = 0;             // selected row in its cycle list
+static int     progScroll = 0;
+static uint8_t editCycleIdx = 0;        // library cycle open in step editor
+static int     editStep = 0;
+
+// ------------------------------------------------------------------- lookup
+static const char *kStateNames[] = {"READY", "RUNNING", "PAUSED", "COMPLETE", "ALARM"};
+static const char *kAlarmNames[] = {"", "LEVEL SENSOR", "OVER TEMP", "TEMP WATCHDOG",
+                                    "FILL WATCHDOG", "VFD FAULT", "DOOR FAULT",
+                                    "DRAIN FAULT", "SERVICE DUE"};
+
+// ----------------------------------------------------------------- smoothing
+struct SmoothVal {
+  float v = 0; bool init = false;
+  float to(float target, float dt, float speed = 9.0f) {
+    if (!init) { v = target; init = true; }
+    float k = dt * speed; if (k > 1) k = 1;
+    v += (target - v) * k;
+    return v;
+  }
+};
+static SmoothVal smRpm, smTemp, smLevel, smProgress;
+
+static float easeSmooth(float t) { return t * t * (3 - 2 * t); }
+
+// ------------------------------------------------------------- text helpers
+static String fmtTime(int secs) {
+  if (secs < 0) secs = 0;
+  char b[8]; snprintf(b, sizeof(b), "%d:%02d", secs / 60, secs % 60);
+  return String(b);
+}
+static String tempText(float f) {
+  if (useFahrenheit) return String((int)lroundf(f)) + " F";
+  return String((int)lroundf((f - 32.0f) * 5.0f / 9.0f)) + " C";
+}
+
+static String programSummary(const Fm7ProgramDef &p) {
+  int pre = 0, wash = 0, rinse = 0, spin = 0;
+  for (uint8_t i = 0; i < p.count; i++) {
+    const Fm7CycleDef &c = g_fm7Cycles[p.cycles[i] % kFm7CycleCount];
+    switch (c.type) {
+      case CY_PREWASH: pre++; break;
+      case CY_WASH:    wash++; break;
+      case CY_RINSE:   rinse++; break;
+      case CY_SPIN:
+        for (uint8_t j = 0; j < c.step_count; j++)
+          if (c.steps[j].rpm > spin) spin = c.steps[j].rpm;
+        break;
+    }
+  }
+  String s;
+  if (pre)   s += String(pre) + " PREWASH  ";
+  if (wash)  s += String(wash) + " WASH  ";
+  if (rinse) s += String(rinse) + (rinse == 1 ? " RINSE  " : " RINSES  ");
+  if (spin > 100) s += "SPIN " + String(spin);
+  if (!s.length()) s = "EMPTY PROGRAM";
+  s.trim();
+  return s;
+}
+
+// --------------------------------------------------------------- primitives
+static lgfx::LovyanGFX *D() { return useCanvas ? (lgfx::LovyanGFX *)&canvas : (lgfx::LovyanGFX *)&gfx; }
+
+static uint16_t blend565(uint16_t a, uint16_t b, float t) {
+  if (t <= 0) return a; if (t >= 1) return b;
+  int ar = (a >> 11) & 31, ag = (a >> 5) & 63, ab = a & 31;
+  int br = (b >> 11) & 31, bg = (b >> 5) & 63, bb = b & 31;
+  return (uint16_t)((((int)(ar + (br - ar) * t)) << 11) |
+                    (((int)(ag + (bg - ag) * t)) << 5) |
+                     ((int)(ab + (bb - ab) * t)));
+}
+
+static void panel(lgfx::LovyanGFX *d, const Rect &r, int ox, uint16_t fill, uint16_t edge) {
+  d->fillRoundRect(r.x + ox, r.y, r.w, r.h, 10, fill);
+  d->drawRoundRect(r.x + ox, r.y, r.w, r.h, 10, edge);
+}
+
+static void drawButton(lgfx::LovyanGFX *d, const Rect &r, int ox, const char *label,
+                       uint16_t color, int id, const lgfx::IFont *font, bool enabled = true) {
+  float lit = (id >= 0 && id < ID_COUNT) ? btnLit[id] : 0;
+  uint16_t fill = enabled ? blend565(color, COL_TEXT, lit * 0.35f)
+                          : blend565(COL_PANEL, COL_BG, 0.3f);
+  d->fillRoundRect(r.x + ox, r.y, r.w, r.h, 10, fill);
+  d->drawRoundRect(r.x + ox, r.y, r.w, r.h, 10,
+                   enabled ? blend565(color, COL_TEXT, 0.25f + lit * 0.4f) : COL_EDGE);
+  d->setFont(font);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(enabled ? COL_TEXT : COL_DIM);
+  d->drawString(label, r.x + ox + r.w / 2, r.y + r.h / 2 + 1);
+}
+
+static void label9(lgfx::LovyanGFX *d, int x, int y, const char *s, uint16_t c,
+                   textdatum_t dat = textdatum_t::middle_left) {
+  d->setFont(&fonts::FreeSansBold9pt7b);
+  d->setTextDatum(dat);
+  d->setTextColor(c);
+  d->drawString(s, x, y);
+}
+
+// Output chip: small rounded status indicator.
+static void drawChip(lgfx::LovyanGFX *d, const Rect &r, int ox, const char *label,
+                     bool on, uint16_t onColor) {
+  uint16_t fill = on ? blend565(COL_PANEL, onColor, 0.25f) : COL_PANEL;
+  d->fillRoundRect(r.x + ox, r.y, r.w, r.h, 10, fill);
+  d->drawRoundRect(r.x + ox, r.y, r.w, r.h, 10, on ? onColor : COL_EDGE);
+  d->fillCircle(r.x + ox + 20, r.y + r.h / 2, 7, on ? onColor : RGB565(50, 58, 76));
+  label9(d, r.x + ox + 38, r.y + r.h / 2 + 1, label, on ? COL_TEXT : COL_DIM);
+}
+
+// Motor chip with direction arrows (forward / reverse).
+static void drawMotorChip(lgfx::LovyanGFX *d, const Rect &r, int ox, bool on, int dir) {
+  uint16_t c = on ? COL_ACCENT : COL_EDGE;
+  uint16_t fill = on ? blend565(COL_PANEL, COL_ACCENT, 0.25f) : COL_PANEL;
+  d->fillRoundRect(r.x + ox, r.y, r.w, r.h, 10, fill);
+  d->drawRoundRect(r.x + ox, r.y, r.w, r.h, 10, c);
+  d->fillCircle(r.x + ox + 20, r.y + r.h / 2, 7, on ? COL_ACCENT : RGB565(50, 58, 76));
+  const char *lbl = !on ? "MOTOR" : (dir < 0 ? "REV" : "FWD");
+  label9(d, r.x + ox + 38, r.y + r.h / 2 + 1, lbl, on ? COL_TEXT : COL_DIM);
+  // direction triangles: left = reverse, right = forward
+  int cx = r.x + ox + r.w - 34, cy = r.y + r.h / 2;
+  uint16_t fwdC = (on && dir > 0) ? COL_GOOD : RGB565(50, 58, 76);
+  uint16_t revC = (on && dir < 0) ? COL_WARN : RGB565(50, 58, 76);
+  d->fillTriangle(cx + 4, cy - 7, cx + 4, cy + 7, cx + 16, cy, fwdC);
+  d->fillTriangle(cx - 4, cy - 7, cx - 4, cy + 7, cx - 16, cy, revC);
+}
+
+// Big readout tile.
+static void drawTile(lgfx::LovyanGFX *d, const Rect &r, int ox, const char *label,
+                     const String &value, const char *sub, uint16_t accent) {
+  panel(d, r, ox, COL_PANEL, COL_EDGE);
+  d->fillRoundRect(r.x + ox, r.y, 6, r.h, 3, accent);
+  label9(d, r.x + ox + 20, r.y + 20, label, COL_DIM);
+  d->setFont(&fonts::FreeSansBold24pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(COL_TEXT);
+  d->drawString(value, r.x + ox + 20, r.y + r.h / 2 + 8);
+  if (sub && sub[0]) label9(d, r.x + ox + 20, r.y + r.h - 18, sub, COL_DIM);
+}
+
+// Editable parameter row: label left, value + [-][+] right.
+static void drawParamRow(lgfx::LovyanGFX *d, const Rect &r, int ox, const char *lbl,
+                         const String &val, int idMinus) {
+  panel(d, r, ox, COL_PANEL, COL_EDGE);
+  label9(d, r.x + ox + 16, r.y + r.h / 2 + 1, lbl, COL_DIM);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextDatum(textdatum_t::middle_right);
+  d->setTextColor(COL_TEXT);
+  d->drawString(val, r.x + ox + r.w - 190, r.y + r.h / 2 + 1);
+  drawButton(d, rowMinus(r), ox, "-", COL_PANEL_HI, idMinus, &fonts::FreeSansBold12pt7b);
+  drawButton(d, rowPlus(r), ox, "+", COL_PANEL_HI, idMinus + 1, &fonts::FreeSansBold12pt7b);
+}
+
+// Build a UI view from the remote controller's status word, using the local
+// tables for names (the HMI owns the tables and syncs them to the controller).
+static void buildLinkView() {
+  const Fm7Status &s = g_link.st;
+  Fm7SimView &v = linkView;
+  v.fill_valve  = s.outputs & (O_FILL_COLD | O_FILL_HOT);
+  v.drain_valve = s.outputs & O_DRAIN;
+  v.chem = 0;
+  for (uint8_t c = 0; c < 4; c++)
+    if (s.outputs & (uint16_t)(O_CHEM1 << c)) v.chem = c + 1;
+  v.motor_on  = s.rpm > 5;
+  v.motor_dir = s.motor_dir == 1 ? +1 : (s.motor_dir == 2 ? -1 : 0);
+  v.cooldown  = s.flags & FLG_COOLDOWN;
+  v.program_name = g_fm7Programs[(s.program - 1) % kFm7ProgramCount].name;
+  v.rpm_target   = s.rpm_target;
+  v.rpm_actual   = s.rpm;
+  v.level_actual = s.level_cm;
+  v.temp_actual  = s.temp_f;
+  v.step_total   = s.step_total;
+  v.step_name = ""; v.cycle_name = ""; v.level_target = 0;
+  if (v.cooldown) {
+    v.step_name = "COOL DOWN"; v.cycle_name = "SAFETY HOLD";
+  } else if (s.state == S_RUN || s.state == S_PAUSED || s.state == S_ALARM) {
+    const Fm7CycleDef &c = g_fm7Cycles[s.cycle_lib % kFm7CycleCount];
+    v.cycle_name = c.name;
+    if (s.step >= 1 && s.step <= c.step_count) {
+      const Fm7StepDef &sd = c.steps[s.step - 1];
+      v.step_name = fm7StepName(sd);
+      v.level_target = (sd.fill && sd.end_type == END_LEVEL) ? sd.level_cm : 0;
+    }
+  }
+}
+
+// --------------------------------------------------------------- header bar
+static void drawHeader(lgfx::LovyanGFX *d) {
+  d->fillRect(0, 0, SCR_W, HDR_H, COL_HEADER);
+  d->drawFastHLine(0, HDR_H - 1, SCR_W, COL_EDGE);
+  d->drawBitmap(16, (HDR_H - BC_LOGO_H) / 2, bc_logo, BC_LOGO_W, BC_LOGO_H, COL_LOGO);
+  label9(d, 148, HDR_H / 2 + 1, "FM7 WASHER-EXTRACTOR", COL_DIM);
+
+  // Link chip: green when the STM32 controller is talking, otherwise the
+  // onboard simulator badge (tap while running to inject a fault).
+  bool canInject = !linkUp && (ST().state == S_RUN || ST().state == S_PAUSED);
+  uint16_t c = linkUp ? COL_GOOD : (canInject ? COL_WARN : COL_DIM);
+  d->drawRoundRect(R_SIMCHIP.x, R_SIMCHIP.y, R_SIMCHIP.w, R_SIMCHIP.h, 9,
+                   blend565(c, COL_TEXT, btnLit[ID_SIM] * 0.5f));
+  d->setFont(&fonts::FreeSansBold9pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(c);
+  d->drawString(linkUp ? "LINK OK" : "SIM MODE",
+                R_SIMCHIP.x + R_SIMCHIP.w / 2, R_SIMCHIP.y + R_SIMCHIP.h / 2 + 1);
+}
+
+// --------------------------------------------------------------- idle frame
+static void drawIdleFrame(lgfx::LovyanGFX *d, int ox) {
+  const Fm7ProgramDef &p = curProgram();
+
+  panel(d, R_I_CARD, ox, COL_PANEL, COL_EDGE);
+  label9(d, R_I_CARD.x + ox + 20, R_I_CARD.y + 26, "SELECTED PROGRAM", COL_DIM);
+  d->setFont(&fonts::FreeSansBold24pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(COL_TEXT);
+  d->drawString(String("P") + ST().program + "  " + p.name, R_I_CARD.x + ox + 20, R_I_CARD.y + 86);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextColor(COL_ACCENT);
+  d->drawString(programSummary(p), R_I_CARD.x + ox + 20, R_I_CARD.y + 138);
+  label9(d, R_I_CARD.x + ox + 20, R_I_CARD.y + 172,
+         (String(p.count) + " CYCLES").c_str(), COL_DIM);
+
+  drawButton(d, R_I_PREV, ox, "<", COL_PANEL_HI, ID_PREV, &fonts::FreeSansBold18pt7b);
+  drawButton(d, R_I_NEXT, ox, ">", COL_PANEL_HI, ID_NEXT, &fonts::FreeSansBold18pt7b);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_DIM);
+  d->drawString(String(ST().program) + " / " + kFm7ProgramCount,
+                (R_I_PREV.x + R_I_NEXT.x + R_I_NEXT.w) / 2 + ox,
+                R_I_PREV.y + R_I_PREV.h / 2 + 1);
+
+  bool canStart = p.count > 0;
+  drawButton(d, R_I_START, ox, "START", COL_START, ID_START, &fonts::FreeSansBold24pt7b, canStart);
+
+  // live machine info strip
+  panel(d, R_I_INFO, ox, COL_PANEL, COL_EDGE);
+  int third = R_I_INFO.w / 3;
+  for (int i = 0; i < 3; i++) {
+    int cx = R_I_INFO.x + ox + third * i + third / 2;
+    const char *lbl = i == 0 ? "TEMP" : (i == 1 ? "LEVEL" : "DOOR");
+    String v = i == 0 ? tempText(smTemp.v)
+             : i == 1 ? String((int)lroundf(smLevel.v)) + " cm"
+                      : String(doorLocked() ? "LOCKED" : "UNLOCKED");
+    label9(d, cx, R_I_INFO.y + 24, lbl, COL_DIM, textdatum_t::middle_center);
+    d->setFont(&fonts::FreeSansBold12pt7b);
+    d->setTextDatum(textdatum_t::middle_center);
+    d->setTextColor(i == 2 && doorLocked() ? COL_WARN : COL_TEXT);
+    d->drawString(v, cx, R_I_INFO.y + 58);
+    if (i) d->drawFastVLine(R_I_INFO.x + ox + third * i, R_I_INFO.y + 14, R_I_INFO.h - 28, COL_EDGE);
+  }
+
+  drawButton(d, R_I_MENU, ox, "MENU", COL_PANEL_HI, ID_MENU, &fonts::FreeSansBold18pt7b);
+}
+
+// ---------------------------------------------------------------- run frame
+static void drawRunFrame(lgfx::LovyanGFX *d, int ox) {
+  const Fm7Status &st = ST();
+  const Fm7SimView &v = VW();
+  bool alarm = (st.state == S_ALARM);
+  bool paused = (st.state == S_PAUSED);
+
+  // state pill
+  uint16_t pc = alarm ? COL_BAD : paused ? COL_WARN : v.cooldown ? COL_ACCENT : COL_GOOD;
+  d->fillRoundRect(R_R_PILL.x + ox, R_R_PILL.y, R_R_PILL.w, R_R_PILL.h, 26,
+                   blend565(COL_PANEL, pc, 0.3f));
+  d->drawRoundRect(R_R_PILL.x + ox, R_R_PILL.y, R_R_PILL.w, R_R_PILL.h, 26, pc);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  const char *pill = alarm ? kAlarmNames[st.alarm]
+                   : paused ? "PAUSED"
+                   : v.cooldown ? "COOL DOWN" : "RUNNING";
+  d->drawString(pill, R_R_PILL.x + ox + R_R_PILL.w / 2, R_R_PILL.y + R_R_PILL.h / 2 + 1);
+
+  // program name right of pill
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(COL_DIM);
+  d->drawString(String("P") + st.program + "  " + v.program_name, R_R_PILL.x + ox + R_R_PILL.w + 20,
+                R_R_PILL.y + R_R_PILL.h / 2 + 1);
+
+  // readout tiles
+  String rpmSub = v.rpm_target > 0 ? "TARGET " + String((int)v.rpm_target) : "";
+  drawTile(d, R_R_TILE0, ox, "DRUM SPEED", String((int)lroundf(smRpm.v)) + " RPM",
+           rpmSub.c_str(), COL_ACCENT);
+  drawTile(d, R_R_TILE1, ox, "WATER TEMP", tempText(smTemp.v),
+           smTemp.v >= 100 ? "HOT" : "", smTemp.v >= 100 ? COL_WARN : COL_ACCENT);
+  String lvlSub = v.level_target > 0 ? "TARGET " + String((int)v.level_target) + " cm" : "";
+  drawTile(d, R_R_TILE2, ox, "WATER LEVEL", String((int)lroundf(smLevel.v)) + " cm",
+           lvlSub.c_str(), COL_ACCENT);
+
+  // progress bar with sweep
+  const Rect &b = R_R_BAR;
+  d->fillRoundRect(b.x + ox, b.y, b.w, b.h, 12, COL_PANEL);
+  d->drawRoundRect(b.x + ox, b.y, b.w, b.h, 12, COL_EDGE);
+  int pw = (int)(smProgress.v * (b.w - 8));
+  if (pw > 4) {
+    uint16_t pcol = alarm ? COL_BAD : COL_ACCENT;
+    d->fillRoundRect(b.x + ox + 4, b.y + 4, pw, b.h - 8, 8, pcol);
+    if (!alarm && !paused) {   // moving highlight sweep
+      float s = fmodf(millis() / 1400.0f, 1.0f);
+      int sx = b.x + ox + 4 + (int)(s * pw);
+      int sw = 36; if (sx + sw > b.x + ox + 4 + pw) sw = b.x + ox + 4 + pw - sx;
+      if (sw > 4) d->fillRoundRect(sx, b.y + 4, sw, b.h - 8, 8, blend565(pcol, COL_TEXT, 0.3f));
+    }
+  }
+
+  // cycle / step strip
+  String left = String(v.cycle_name);
+  if (left.length() && v.step_name[0]) left += "   -   " + String(v.step_name);
+  else if (v.step_name[0]) left = v.step_name;
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(alarm ? COL_BAD : COL_TEXT);
+  d->drawString(left, b.x + ox, b.y + 44);
+  if (!v.cooldown && st.cycle_total) {
+    String right = "CYCLE " + String(st.cycle_idx) + "/" + st.cycle_total +
+                   "   STEP " + st.step + "/" + v.step_total +
+                   "   " + fmtTime(st.step_secs_left);
+    d->setTextDatum(textdatum_t::middle_right);
+    d->setTextColor(COL_DIM);
+    d->drawString(right, b.x + ox + b.w, b.y + 44);
+  } else if (v.cooldown) {
+    d->setTextDatum(textdatum_t::middle_right);
+    d->setTextColor(COL_ACCENT);
+    d->drawString("SAFE HOLD " + fmtTime(st.step_secs_left), b.x + ox + b.w, b.y + 44);
+  }
+
+  // output chips
+  const char *chemLbl = v.chem ? kChemNames[v.chem] : "CHEMICAL";
+  Rect chip = {16, 340, 148, 52};
+  drawChip(d, chip, ox, "FILL", v.fill_valve, COL_ACCENT);  chip.x += 155;
+  drawChip(d, chip, ox, "DRAIN", v.drain_valve, COL_WARN);  chip.x += 155;
+  drawChip(d, chip, ox, chemLbl, v.chem != 0, COL_GOOD);    chip.x += 155;
+  drawMotorChip(d, chip, ox, v.motor_on, v.motor_dir);      chip.x += 155;
+  drawChip(d, chip, ox, doorLocked() ? "LOCKED" : "DOOR", doorLocked(), COL_BAD);
+
+  // controls
+  if (alarm)
+    drawButton(d, R_R_PAUSE, ox, "CLEAR", COL_BAD, ID_PAUSE, &fonts::FreeSansBold18pt7b);
+  else
+    drawButton(d, R_R_PAUSE, ox, paused ? "RESUME" : "PAUSE", COL_PANEL_HI, ID_PAUSE,
+               &fonts::FreeSansBold18pt7b);
+  drawButton(d, R_R_STOP, ox, "STOP", RGB565(120, 40, 40), ID_STOP, &fonts::FreeSansBold18pt7b);
+  drawButton(d, R_R_ADV, ox, "ADVANCE", COL_PANEL_HI, ID_ADVANCE, &fonts::FreeSansBold18pt7b,
+             !alarm && !v.cooldown);
+
+  panel(d, R_R_TIME, ox, COL_PANEL, COL_EDGE);
+  label9(d, R_R_TIME.x + ox + 14, R_R_TIME.y + 16, "TIME LEFT", COL_DIM);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_right);
+  d->setTextColor(COL_TEXT);
+  d->drawString(fmtTime(st.total_secs_left), R_R_TIME.x + ox + R_R_TIME.w - 14,
+                R_R_TIME.y + R_R_TIME.h / 2 + 6);
+}
+
+// --------------------------------------------------------------- done frame
+static void drawDoneFrame(lgfx::LovyanGFX *d, int ox) {
+  int cx = SCR_W / 2 + ox;
+  d->fillCircle(cx, 170, 56, blend565(COL_PANEL, COL_GOOD, 0.35f));
+  d->drawCircle(cx, 170, 56, COL_GOOD);
+  d->drawCircle(cx, 170, 55, COL_GOOD);
+  // check mark
+  d->drawWideLine(cx - 26, 172, cx - 8, 192, 6, COL_GOOD);
+  d->drawWideLine(cx - 8, 192, cx + 30, 148, 6, COL_GOOD);
+
+  d->setFont(&fonts::FreeSansBold24pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString("CYCLE COMPLETE", cx, 268);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextColor(COL_DIM);
+  d->drawString(String("P") + ST().program + "  " + curProgram().name, cx, 312);
+  d->setTextColor(COL_GOOD);
+  d->drawString("DOOR UNLOCKED - READY TO UNLOAD", cx, 346);
+
+  drawButton(d, R_D_FINISH, ox, "FINISH", COL_START, ID_FINISH, &fonts::FreeSansBold18pt7b);
+}
+
+// --------------------------------------------------------------- menu frame
+static void menuCard(lgfx::LovyanGFX *d, const Rect &r, int ox, const char *title,
+                     const char *sub, int id) {
+  float lit = btnLit[id];
+  d->fillRoundRect(r.x + ox, r.y, r.w, r.h, 14, blend565(COL_PANEL, COL_PANEL_HI, 0.5f + lit));
+  d->drawRoundRect(r.x + ox, r.y, r.w, r.h, 14, blend565(COL_EDGE, COL_ACCENT, lit));
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString(title, r.x + ox + r.w / 2, r.y + r.h / 2 - 18);
+  label9(d, r.x + ox + r.w / 2, r.y + r.h / 2 + 24, sub, COL_DIM, textdatum_t::middle_center);
+}
+
+static void drawMenuFrame(lgfx::LovyanGFX *d, int ox) {
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString("MENU", SCR_W / 2 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  menuCard(d, R_M_PROG, ox, "PROGRAM SETUP", "CYCLES AND STEPS - EL6 STYLE", ID_M_PROG);
+  menuCard(d, R_M_SET, ox, "SETTINGS", "DISPLAY, UNITS, SOUND", ID_M_SET);
+
+  label9(d, SCR_W / 2 + ox, 420, "FM7 HMI  " FW_VERSION "  -  SIMULATOR BUILD",
+         COL_DIM, textdatum_t::middle_center);
+}
+
+// ------------------------------------------------------ program setup frame
+static void drawProgFrame(lgfx::LovyanGFX *d, int ox) {
+  Fm7ProgramDef &p = g_fm7Programs[editProg];
+
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  drawButton(d, R_P_PREV, ox, "<", COL_PANEL_HI, ID_P_PREV, &fonts::FreeSansBold12pt7b);
+  drawButton(d, R_P_NEXT, ox, ">", COL_PANEL_HI, ID_P_NEXT, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString(String("P") + (editProg + 1) + "  " + p.name,
+                (R_P_PREV.x + R_P_PREV.w + R_P_NEXT.x) / 2 + ox,
+                R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  // cycle list
+  if (p.count == 0) {
+    label9(d, 350 + ox, 250, "EMPTY PROGRAM - PRESS ADD TO INSERT A CYCLE",
+           COL_DIM, textdatum_t::middle_center);
+  }
+  for (int r = 0; r < PROG_VIS_ROWS; r++) {
+    int idx = progScroll + r;
+    if (idx >= p.count) break;
+    const Fm7CycleDef &c = g_fm7Cycles[p.cycles[idx] % kFm7CycleCount];
+    Rect rr = progRow(r);
+    bool sel = (idx == progSel);
+    float lit = btnLit[ID_ROW_BASE + r];
+    d->fillRoundRect(rr.x + ox, rr.y, rr.w, rr.h, 10,
+                     sel ? blend565(COL_PANEL_HI, COL_ACCENT, 0.18f + lit * 0.3f)
+                         : blend565(COL_PANEL, COL_PANEL_HI, lit));
+    d->drawRoundRect(rr.x + ox, rr.y, rr.w, rr.h, 10, sel ? COL_ACCENT : COL_EDGE);
+    d->setFont(&fonts::FreeSansBold12pt7b);
+    d->setTextDatum(textdatum_t::middle_left);
+    d->setTextColor(sel ? COL_TEXT : COL_DIM);
+    d->drawString(String(idx + 1) + ".  " + c.name, rr.x + ox + 18, rr.y + rr.h / 2 + 1);
+    d->setTextDatum(textdatum_t::middle_right);
+    d->setTextColor(COL_DIM);
+    d->drawString(String(c.step_count) + (c.step_count == 1 ? " STEP" : " STEPS"),
+                  rr.x + ox + rr.w - 18, rr.y + rr.h / 2 + 1);
+  }
+
+  bool canScroll = p.count > PROG_VIS_ROWS;
+  drawButton(d, R_P_SCRUP, ox, "UP", COL_PANEL_HI, ID_SCROLL_UP,
+             &fonts::FreeSansBold12pt7b, canScroll && progScroll > 0);
+  drawButton(d, R_P_SCRDN, ox, "DN", COL_PANEL_HI, ID_SCROLL_DN,
+             &fonts::FreeSansBold12pt7b, canScroll && progScroll < p.count - PROG_VIS_ROWS);
+
+  bool hasSel = p.count > 0;
+  drawButton(d, progBtn(0), ox, "< CYC", COL_PANEL_HI, ID_CYC_PREV, &fonts::FreeSansBold12pt7b, hasSel);
+  drawButton(d, progBtn(1), ox, "CYC >", COL_PANEL_HI, ID_CYC_NEXT, &fonts::FreeSansBold12pt7b, hasSel);
+  drawButton(d, progBtn(2), ox, "ADD", COL_START, ID_CYC_ADD, &fonts::FreeSansBold12pt7b,
+             p.count < FM7_MAX_CYCLES);
+  drawButton(d, progBtn(3), ox, "DELETE", RGB565(120, 40, 40), ID_CYC_DEL,
+             &fonts::FreeSansBold12pt7b, hasSel);
+  drawButton(d, progBtn(4), ox, "STEPS", COL_ACCENT, ID_CYC_EDIT, &fonts::FreeSansBold12pt7b, hasSel);
+}
+
+// --------------------------------------------------------- step editor frame
+static void drawCycleFrame(lgfx::LovyanGFX *d, int ox) {
+  Fm7CycleDef &c = g_fm7Cycles[editCycleIdx % kFm7CycleCount];
+  if (editStep >= c.step_count) editStep = c.step_count - 1;
+  if (editStep < 0) editStep = 0;
+  Fm7StepDef &s = c.steps[editStep];
+
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(COL_TEXT);
+  d->drawString(c.name, 144 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  drawButton(d, R_C_SPREV, ox, "<", COL_PANEL_HI, ID_STEP_PREV, &fonts::FreeSansBold12pt7b,
+             editStep > 0);
+  drawButton(d, R_C_SNEXT, ox, ">", COL_PANEL_HI, ID_STEP_NEXT, &fonts::FreeSansBold12pt7b,
+             editStep < c.step_count - 1);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_ACCENT);
+  d->drawString("STEP " + String(editStep + 1) + "/" + c.step_count,
+                (R_C_SPREV.x + R_C_SPREV.w + R_C_SNEXT.x) / 2 + ox,
+                R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  String endVal = (s.end_type == END_TIME) ? String(s.secs) + " s"
+                                           : String(s.level_cm) + " cm";
+  String rpmVal = s.rpm == 0 ? "0  (STILL)"
+                : s.rpm <= 60 ? String(s.rpm) + "  (REVERSING)"
+                              : String(s.rpm) + "  (FORWARD)";
+
+  drawParamRow(d, cycRow(0), ox, "FILL VALVE", s.fill ? "ON" : "OFF", ID_SP_BASE + 0);
+  drawParamRow(d, cycRow(1), ox, "DRAIN", s.drain ? "OPEN" : "CLOSED", ID_SP_BASE + 2);
+  drawParamRow(d, cycRow(2), ox, "CHEMICAL SIGNAL", kChemNames[s.chem], ID_SP_BASE + 4);
+  drawParamRow(d, cycRow(3), ox, "END OF STEP",
+               s.end_type == END_TIME ? "TIME" : "LEVEL", ID_SP_BASE + 6);
+  drawParamRow(d, cycRow(4), ox,
+               s.end_type == END_TIME ? "STEP TIME" : "TARGET LEVEL", endVal, ID_SP_BASE + 8);
+  drawParamRow(d, cycRow(5), ox, "DRUM SPEED (RPM)", rpmVal, ID_SP_BASE + 10);
+
+  drawButton(d, R_C_SADD, ox, "ADD STEP", COL_START, ID_STEP_ADD,
+             &fonts::FreeSansBold9pt7b, c.step_count < FM7_MAX_STEPS);
+  drawButton(d, R_C_SDEL, ox, "DEL STEP", RGB565(120, 40, 40), ID_STEP_DEL,
+             &fonts::FreeSansBold9pt7b, c.step_count > 1);
+  label9(d, 784 + ox, R_C_SADD.y + R_C_SADD.h / 2 + 1,
+         "SHARED CYCLE - EDITS AFFECT ALL PROGRAMS", COL_DIM, textdatum_t::middle_right);
+}
+
+// ----------------------------------------------------------- settings frame
+static void drawSettingsFrame(lgfx::LovyanGFX *d, int ox) {
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString("SETTINGS", SCR_W / 2 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  drawParamRow(d, setRow(0), ox, "BRIGHTNESS", String(brightnessPct) + " %", ID_SET_BASE + 0);
+  drawParamRow(d, setRow(1), ox, "TEMPERATURE UNITS",
+               useFahrenheit ? "FAHRENHEIT" : "CELSIUS", ID_SET_BASE + 2);
+  drawParamRow(d, setRow(2), ox, "KEY BEEP", keyBeep ? "ON" : "OFF", ID_SET_BASE + 4);
+
+  label9(d, SCR_W / 2 + ox, 420, "FM7 HMI  " FW_VERSION, COL_DIM, textdatum_t::middle_center);
+}
+
+// -------------------------------------------------------------- compositing
+static void drawFrame(lgfx::LovyanGFX *d, int8_t f, int ox) {
+  switch (f) {
+    case F_IDLE:     drawIdleFrame(d, ox); break;
+    case F_RUN:      drawRunFrame(d, ox); break;
+    case F_DONE:     drawDoneFrame(d, ox); break;
+    case F_MENU:     drawMenuFrame(d, ox); break;
+    case F_PROG:     drawProgFrame(d, ox); break;
+    case F_SETTINGS: drawSettingsFrame(d, ox); break;
+    case F_CYCLE:    drawCycleFrame(d, ox); break;
+  }
+}
+
+static int8_t frameForState() {
+  switch (ST().state) {
+    case S_RUN: case S_PAUSED: case S_ALARM: return F_RUN;
+    case S_DONE: return F_DONE;
+    default: return (menuTarget >= 0) ? menuTarget : F_IDLE;
+  }
+}
+
+static void drawScreen(float dt) {
+  // machine activity closes menus
+  if (ST().state != S_IDLE) menuTarget = -1;
+
+  int8_t want = frameForState();
+  if (want != curFrame && trans >= 1.0f) {
+    prevFrame = curFrame;
+    curFrame = want;
+    trans = 0;
+    transDir = (want > prevFrame) ? -1 : 1;
+  }
+  if (trans < 1.0f) {
+    trans += dt / 0.28f;
+    if (trans > 1) trans = 1;
+  }
+
+  smRpm.to(VW().rpm_actual, dt);
+  smTemp.to(VW().temp_actual, dt);
+  smLevel.to(VW().level_actual, dt);
+  smProgress.to(ST().progress_pct / 100.0f, dt, 4.0f);
+  for (float &l : btnLit) { l -= dt * 4.0f; if (l < 0) l = 0; }
+
+  lgfx::LovyanGFX *d = D();
+  d->fillRect(0, HDR_H, SCR_W, SCR_H - HDR_H, COL_BG);
+
+  if (trans < 1.0f) {
+    float e = easeSmooth(trans);
+    drawFrame(d, prevFrame, (int)(transDir * e * SCR_W));
+    drawFrame(d, curFrame, (int)(transDir * (e - 1.0f) * SCR_W));
+  } else {
+    drawFrame(d, curFrame, 0);
+  }
+
+  drawHeader(d);
+  if (useCanvas) canvas.pushSprite(0, 0);
+}
+
+// ------------------------------------------------------------------- editing
+static void editStepParam(int row, int dir) {
+  Fm7CycleDef &c = g_fm7Cycles[editCycleIdx % kFm7CycleCount];
+  Fm7StepDef &s = c.steps[editStep];
+  switch (row) {
+    case 0: s.fill = !s.fill; break;
+    case 1: s.drain = !s.drain; break;
+    case 2: { int v = s.chem + dir; s.chem = v < 0 ? 0 : (v > 4 ? 4 : v); } break;
+    case 3: s.end_type = (s.end_type == END_TIME) ? END_LEVEL : END_TIME; break;
+    case 4:
+      if (s.end_type == END_TIME) {
+        int v = s.secs + dir * 5; s.secs = v < 5 ? 5 : (v > 240 ? 240 : v);
+      } else {
+        int v = s.level_cm + dir; s.level_cm = v < 0 ? 0 : (v > 30 ? 30 : v);
+      }
+      break;
+    case 5: { int v = s.rpm + dir * 25; s.rpm = v < 0 ? 0 : (v > 1000 ? 1000 : v); } break;
+  }
+}
+
+static void editSettings(int row, int dir) {
+  switch (row) {
+    case 0:
+      brightnessPct += dir * 10;
+      if (brightnessPct < 20) brightnessPct = 20;
+      if (brightnessPct > 100) brightnessPct = 100;
+      gfx.setBrightness((uint8_t)(brightnessPct * 255 / 100));
+      break;
+    case 1: useFahrenheit = !useFahrenheit; break;
+    case 2: keyBeep = !keyBeep; break;
+  }
+}
+
+static void clampProgView(const Fm7ProgramDef &p) {
+  if (progSel >= p.count) progSel = p.count - 1;
+  if (progSel < 0) progSel = 0;
+  int maxScroll = p.count > PROG_VIS_ROWS ? p.count - PROG_VIS_ROWS : 0;
+  if (progScroll > maxScroll) progScroll = maxScroll;
+  if (progScroll < 0) progScroll = 0;
+  if (progSel < progScroll) progScroll = progSel;
+  if (progSel >= progScroll + PROG_VIS_ROWS) progScroll = progSel - PROG_VIS_ROWS + 1;
+}
+
+// -------------------------------------------------------------- interaction
+static int hitTest(int x, int y) {
+  if (R_SIMCHIP.contains(x, y)) return ID_SIM;
+
+  switch (curFrame) {
+    case F_IDLE:
+      if (R_I_START.contains(x, y)) return ID_START;
+      if (R_I_PREV.contains(x, y)) return ID_PREV;
+      if (R_I_NEXT.contains(x, y)) return ID_NEXT;
+      if (R_I_MENU.contains(x, y)) return ID_MENU;
+      break;
+    case F_RUN:
+      if (R_R_PAUSE.contains(x, y)) return ID_PAUSE;
+      if (R_R_STOP.contains(x, y)) return ID_STOP;
+      if (R_R_ADV.contains(x, y)) return ID_ADVANCE;
+      break;
+    case F_DONE:
+      if (R_D_FINISH.contains(x, y)) return ID_FINISH;
+      break;
+    case F_MENU:
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      if (R_M_PROG.contains(x, y)) return ID_M_PROG;
+      if (R_M_SET.contains(x, y)) return ID_M_SET;
+      break;
+    case F_PROG: {
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      if (R_P_PREV.contains(x, y)) return ID_P_PREV;
+      if (R_P_NEXT.contains(x, y)) return ID_P_NEXT;
+      if (R_P_SCRUP.contains(x, y)) return ID_SCROLL_UP;
+      if (R_P_SCRDN.contains(x, y)) return ID_SCROLL_DN;
+      for (int r = 0; r < PROG_VIS_ROWS; r++)
+        if (progRow(r).contains(x, y)) return ID_ROW_BASE + r;
+      for (int i = 0; i < 5; i++)
+        if (progBtn(i).contains(x, y)) return ID_CYC_PREV + i;
+      break;
+    }
+    case F_CYCLE: {
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      if (R_C_SPREV.contains(x, y)) return ID_STEP_PREV;
+      if (R_C_SNEXT.contains(x, y)) return ID_STEP_NEXT;
+      if (R_C_SADD.contains(x, y)) return ID_STEP_ADD;
+      if (R_C_SDEL.contains(x, y)) return ID_STEP_DEL;
+      for (int i = 0; i < 6; i++) {
+        Rect r = cycRow(i);
+        if (rowMinus(r).contains(x, y)) return ID_SP_BASE + i * 2;
+        if (rowPlus(r).contains(x, y)) return ID_SP_BASE + i * 2 + 1;
+      }
+      break;
+    }
+    case F_SETTINGS: {
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      for (int i = 0; i < 3; i++) {
+        Rect r = setRow(i);
+        if (rowMinus(r).contains(x, y)) return ID_SET_BASE + i * 2;
+        if (rowPlus(r).contains(x, y)) return ID_SET_BASE + i * 2 + 1;
+      }
+      break;
+    }
+  }
+  return -1;
+}
+
+static bool repeatable(int id) {
+  return id == ID_PREV || id == ID_NEXT ||
+         id == ID_SET_BASE || id == ID_SET_BASE + 1 ||       // brightness
+         id == ID_SCROLL_UP || id == ID_SCROLL_DN ||
+         (id >= ID_SP_BASE + 8 && id <= ID_SP_BASE + 11);    // end value, rpm
+}
+
+static void activate(int id) {
+  if (id < 0 || id >= ID_COUNT) return;
+  btnLit[id] = 1.0f;
+
+  switch (id) {
+    // ---- machine control
+    case ID_START:   machineCmd(C_START); break;
+    case ID_PAUSE:
+      if (ST().state == S_ALARM) machineCmd(C_CLEAR_ALARM);
+      else if (ST().state == S_PAUSED) machineCmd(C_START);
+      else machineCmd(C_PAUSE);
+      break;
+    case ID_STOP:    machineCmd(C_STOP); break;
+    case ID_ADVANCE: machineCmd(C_ADVANCE); break;
+    case ID_FINISH:  machineCmd(C_STOP); break;
+    case ID_PREV: {
+      int p = ST().program - 1; if (p < 1) p = kFm7ProgramCount;
+      machineCmd(C_SELECT_PROG, (uint8_t)p);
+      break;
+    }
+    case ID_NEXT: {
+      int p = ST().program + 1; if (p > kFm7ProgramCount) p = 1;
+      machineCmd(C_SELECT_PROG, (uint8_t)p);
+      break;
+    }
+    case ID_SIM: {   // inject a demo fault (onboard sim only)
+      if (linkUp) break;
+      static uint8_t next = 0;
+      static const uint8_t faults[] = {A_LEVEL, A_VFD, A_DOOR, A_DRAIN};
+      sim.injectAlarm(faults[next++ % 4]);
+      break;
+    }
+
+    // ---- navigation
+    case ID_MENU:   menuTarget = F_MENU; break;
+    case ID_M_PROG:
+      editProg = ST().program - 1;
+      progSel = 0; progScroll = 0;
+      menuTarget = F_PROG;
+      break;
+    case ID_M_SET:  menuTarget = F_SETTINGS; break;
+    case ID_BACK:
+      if (curFrame == F_CYCLE) menuTarget = F_PROG;
+      else if (curFrame == F_PROG || curFrame == F_SETTINGS) menuTarget = F_MENU;
+      else menuTarget = -1;
+      break;
+
+    // ---- program setup
+    case ID_P_PREV:
+      editProg = (editProg + kFm7ProgramCount - 1) % kFm7ProgramCount;
+      progSel = 0; progScroll = 0;
+      break;
+    case ID_P_NEXT:
+      editProg = (editProg + 1) % kFm7ProgramCount;
+      progSel = 0; progScroll = 0;
+      break;
+    case ID_SCROLL_UP: progScroll--; clampProgView(g_fm7Programs[editProg]); break;
+    case ID_SCROLL_DN: progScroll++; clampProgView(g_fm7Programs[editProg]); break;
+    case ID_CYC_PREV: case ID_CYC_NEXT: {
+      Fm7ProgramDef &p = g_fm7Programs[editProg];
+      if (p.count) {
+        int d = (id == ID_CYC_NEXT) ? 1 : kFm7CycleCount - 1;
+        p.cycles[progSel] = (p.cycles[progSel] + d) % kFm7CycleCount;
+      }
+      break;
+    }
+    case ID_CYC_ADD: {
+      Fm7ProgramDef &p = g_fm7Programs[editProg];
+      if (p.count < FM7_MAX_CYCLES) {
+        // insert after the selection (or at 0 when empty)
+        int at = p.count ? progSel + 1 : 0;
+        for (int i = p.count; i > at; i--) p.cycles[i] = p.cycles[i - 1];
+        p.cycles[at] = p.count ? p.cycles[progSel] : 1;   // default WASH 1
+        p.count++;
+        progSel = at;
+        clampProgView(p);
+      }
+      break;
+    }
+    case ID_CYC_DEL: {
+      Fm7ProgramDef &p = g_fm7Programs[editProg];
+      if (p.count) {
+        for (int i = progSel; i < p.count - 1; i++) p.cycles[i] = p.cycles[i + 1];
+        p.count--;
+        clampProgView(p);
+      }
+      break;
+    }
+    case ID_CYC_EDIT: {
+      Fm7ProgramDef &p = g_fm7Programs[editProg];
+      if (p.count) {
+        editCycleIdx = p.cycles[progSel] % kFm7CycleCount;
+        editStep = 0;
+        menuTarget = F_CYCLE;
+      }
+      break;
+    }
+
+    // ---- step editor
+    case ID_STEP_PREV: if (editStep > 0) editStep--; break;
+    case ID_STEP_NEXT:
+      if (editStep < g_fm7Cycles[editCycleIdx].step_count - 1) editStep++;
+      break;
+    case ID_STEP_ADD: {
+      Fm7CycleDef &c = g_fm7Cycles[editCycleIdx % kFm7CycleCount];
+      if (c.step_count < FM7_MAX_STEPS) {
+        for (int i = c.step_count; i > editStep + 1; i--) c.steps[i] = c.steps[i - 1];
+        c.steps[editStep + 1] = c.steps[editStep];   // duplicate current step
+        c.step_count++;
+        editStep++;
+      }
+      break;
+    }
+    case ID_STEP_DEL: {
+      Fm7CycleDef &c = g_fm7Cycles[editCycleIdx % kFm7CycleCount];
+      if (c.step_count > 1) {
+        for (int i = editStep; i < c.step_count - 1; i++) c.steps[i] = c.steps[i + 1];
+        c.step_count--;
+        if (editStep >= c.step_count) editStep = c.step_count - 1;
+      }
+      break;
+    }
+
+    default:
+      if (id >= ID_ROW_BASE && id < ID_ROW_BASE + PROG_VIS_ROWS) {
+        int idx = progScroll + (id - ID_ROW_BASE);
+        if (idx < g_fm7Programs[editProg].count) progSel = idx;
+      } else if (id >= ID_SP_BASE && id < ID_SP_BASE + 12) {
+        int rel = id - ID_SP_BASE;
+        editStepParam(rel / 2, (rel & 1) ? +1 : -1);
+      } else if (id >= ID_SET_BASE && id < ID_SET_BASE + 6) {
+        int rel = id - ID_SET_BASE;
+        editSettings(rel / 2, (rel & 1) ? +1 : -1);
+      }
+      break;
+  }
+
+  // table edits must be re-synced to the STM32 controller
+  if ((id >= ID_CYC_PREV && id <= ID_CYC_DEL) ||
+      id == ID_STEP_ADD || id == ID_STEP_DEL ||
+      (id >= ID_SP_BASE && id < ID_SP_BASE + 12)) {
+    g_link.markDirty();
+  }
+}
+
+static void pollTouch() {
+  static bool wasDown = false;
+  static int heldId = -1;
+  static uint32_t pressMs = 0, lastRepeat = 0;
+
+  int32_t tx, ty;
+  bool down = gfx.getTouch(&tx, &ty);
+  uint32_t now = millis();
+
+  if (down && !wasDown) {
+    if (trans >= 1.0f) {                 // ignore touches mid-transition
+      heldId = hitTest(tx, ty);
+      if (heldId >= 0) { activate(heldId); pressMs = now; lastRepeat = now; }
+    }
+  } else if (down && heldId >= 0 && repeatable(heldId)) {
+    if (now - pressMs > 450 && now - lastRepeat > 140) {
+      if (hitTest(tx, ty) == heldId) { activate(heldId); lastRepeat = now; }
+    }
+  } else if (!down) {
+    heldId = -1;
+  }
+  wasDown = down;
+}
+
+// -------------------------------------------------------------------- setup
+void setup() {
+  Serial.begin(115200);
+  gfx.init();
+  gfx.setRotation(0);
+  gfx.setBrightness((uint8_t)(brightnessPct * 255 / 100));
+
+  canvas.setPsram(true);
+  canvas.setColorDepth(16);
+  if (!canvas.createSprite(SCR_W, SCR_H)) {
+    useCanvas = false;
+    Serial.println("Sprite alloc failed, drawing direct");
+  }
+
+  sim.begin();
+  g_link.begin();
+  Serial.println("FM7 HMI " FW_VERSION " (EL6 programs + STM32 link)");
+}
+
+void loop() {
+  static uint32_t lastMs = millis();
+  uint32_t now = millis();
+  float dt = (now - lastMs) / 1000.0f;
+  lastMs = now;
+  if (dt > 0.1f) dt = 0.1f;
+
+  g_link.poll();
+  linkUp = g_link.up();
+  if (linkUp) buildLinkView();
+
+  sim.update(dt);          // onboard sim stays warm as the fallback source
+  pollTouch();
+  drawScreen(dt);
+
+  uint32_t elapsed = millis() - now;
+  if (elapsed < 33) delay(33 - elapsed);
+}

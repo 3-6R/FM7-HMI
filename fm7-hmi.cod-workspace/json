@@ -1,0 +1,88 @@
+{
+  "folders": [
+    {
+      "name": "FM7 project",
+      "path": "."
+    },
+    {
+      "name": "ESP32 display",
+      "path": "esp32s3-hmi"
+    },
+    {
+      "name": "STM32 simulator",
+      "path": "stm32h563-sim"
+    }
+  ],
+  "extensions": {
+    "recommendations": [
+      "platformio.platformio-ide"
+    ]
+  },
+  "settings": {
+    "files.exclude": {
+      "**/.pio": true
+    }
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "FM7: Install ESP32 dependencies",
+        "type": "process",
+        "command": "pio",
+        "args": [
+          "pkg",
+          "install",
+          "-d",
+          "${workspaceFolder:ESP32 display}"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "FM7: Install STM32 dependencies",
+        "type": "process",
+        "command": "pio",
+        "args": [
+          "pkg",
+          "install",
+          "-d",
+          "${workspaceFolder:STM32 simulator}"
+        ],
+        "problemMatcher": []
+      },
+      {
+        "label": "FM7: Install all dependencies",
+        "dependsOn": [
+          "FM7: Install ESP32 dependencies",
+          "FM7: Install STM32 dependencies"
+        ],
+        "dependsOrder": "sequence",
+        "problemMatcher": []
+      },
+      {
+        "label": "FM7: Build ESP32 HMI",
+        "type": "process",
+        "command": "pio",
+        "args": [
+          "run",
+          "-d",
+          "${workspaceFolder:ESP32 display}"
+        ],
+        "group": "build",
+        "problemMatcher": ["$gcc"]
+      },
+      {
+        "label": "FM7: Build STM32 simulator",
+        "type": "process",
+        "command": "pio",
+        "args": [
+          "run",
+          "-d",
+          "${workspaceFolder:STM32 simulator}"
+        ],
+        "group": "build",
+        "problemMatcher": ["$gcc"]
+      }
+    ]
+  }
+}
