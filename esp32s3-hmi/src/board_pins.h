@@ -99,6 +99,7 @@ public:
     {
       auto config = light.config();
       config.pin_bl = 2;
+      config.freq = 1200;
 
       light.config(config);
       panel.light(&light);

@@ -16,6 +16,8 @@
 // (GPIO17 TX / GPIO18 RX -- see common/fm7_link.h for the full wiring map).
 // ---------------------------------------------------------------------------
 #include <Arduino.h>
+#include <nvs_flash.h>
+#include <nvs.h>
 #include "board_pins.h"
 #include "fm7_sim.h"
 #include "fm7_link_client.h"
@@ -96,8 +98,9 @@ static const Rect R_D_FINISH = {280, 384, 240, 64};
 static const Rect R_T_BACK  = {16, 76, 110, 54};
 
 // menu frame
-static const Rect R_M_PROG = {16, 160, 380, 200};
-static const Rect R_M_SET  = {404, 160, 380, 200};
+static const Rect R_M_PROG = {16, 160, 250, 200};
+static const Rect R_M_CYC  = {275, 160, 250, 200};
+static const Rect R_M_SET  = {534, 160, 250, 200};
 
 // program setup frame
 static const Rect R_P_PREV = {140, 76, 56, 54};
@@ -111,7 +114,8 @@ static const int PROG_VIS_ROWS = 5;
 // cycle / step editor frame
 static const Rect R_C_SPREV = {520, 76, 56, 54};
 static const Rect R_C_SNEXT = {728, 76, 56, 54};
-static Rect cycRow(int i) { return {16, 140 + i * 48, 768, 44}; }
+static Rect cycRow(int i) { return {248, 170 + i * 40, 536, 36}; }
+static Rect cycStepRow(int i) { return {24, 178 + i * 28, 204, 24}; }
 static const Rect R_C_SADD = {16, 430, 180, 44};
 static const Rect R_C_SDEL = {204, 430, 180, 44};
 
@@ -124,7 +128,7 @@ static Rect rowPlus (const Rect &r) { return {r.x + r.w - 86,  r.y + 4, 80, r.h 
 // ------------------------------------------------------------------- frames
 enum Frame : int8_t {
   F_IDLE = 0, F_RUN = 1, F_DONE = 2,
-  F_MENU = 3, F_PROG = 4, F_SETTINGS = 5, F_CYCLE = 6
+  F_MENU = 3, F_PROG = 4, F_SETTINGS = 5, F_CYCLE = 6, F_CYCLES = 7
 };
 
 static int8_t curFrame = F_IDLE, prevFrame = F_IDLE;
@@ -135,7 +139,7 @@ static int8_t menuTarget = -1;     // overrides F_IDLE while machine is idle
 // ---------------------------------------------------------------- touch ids
 enum : int {
   ID_START = 0, ID_PAUSE, ID_STOP, ID_ADVANCE, ID_PREV, ID_NEXT, ID_SIM, ID_FINISH,
-  ID_MENU = 8, ID_BACK = 9, ID_M_PROG = 10, ID_M_SET = 11,
+  ID_MENU = 8, ID_BACK = 9, ID_M_PROG = 10, ID_M_SET = 11, ID_M_CYC = 18,
   ID_P_PREV = 12, ID_P_NEXT = 13,
   ID_SET_BASE = 24,                       // 24..29 settings rows (-,+ pairs)
   ID_ROW_BASE = 30,                       // 30..34 cycle list rows
@@ -144,7 +148,15 @@ enum : int {
   ID_STEP_PREV = 42, ID_STEP_NEXT = 43,
   ID_SP_BASE = 44,                        // 44..55 step param rows (-,+ pairs)
   ID_STEP_ADD = 56, ID_STEP_DEL = 57,
-  ID_COUNT = 58
+  ID_P_RENAME = 58, ID_C_RENAME = 59,
+  ID_NAME_BACKSPACE = 60, ID_NAME_CANCEL = 61, ID_NAME_SAVE = 62,
+  ID_KB_BASE = 63,
+  ID_STEP_TAB_BASE = 103,
+  ID_LIB_ROW_BASE = 112,
+  ID_LIB_UP = 120, ID_LIB_DN = 121,
+  ID_LIB_ADD = 122, ID_LIB_DEL = 123, ID_LIB_EDIT = 124,
+  ID_LIB_TYPE_BASE = 140,
+  ID_COUNT = 145
 };
 static float btnLit[ID_COUNT] = {};
 
@@ -159,6 +171,15 @@ static int     progSel = 0;             // selected row in its cycle list
 static int     progScroll = 0;
 static uint8_t editCycleIdx = 0;        // library cycle open in step editor
 static int     editStep = 0;
+static int     cycleLibSel = 0;
+static int     cycleLibScroll = 0;
+static int8_t  cycleEditorReturn = F_PROG;
+static uint8_t cycleLibType = CY_PREWASH;
+static bool    displayDirty = true;
+
+enum NameTarget : int8_t { NAME_NONE = -1, NAME_PROGRAM = 0, NAME_CYCLE = 1 };
+static NameTarget nameTarget = NAME_NONE;
+static char nameBuffer[16] = {};
 
 // ------------------------------------------------------------------- lookup
 static const char *kStateNames[] = {"READY", "RUNNING", "PAUSED", "COMPLETE", "ALARM"};
@@ -185,6 +206,117 @@ static String fmtTime(int secs) {
   if (secs < 0) secs = 0;
   char b[8]; snprintf(b, sizeof(b), "%d:%02d", secs / 60, secs % 60);
   return String(b);
+}
+
+static const char *kCycleTypeNames[] = {"PREWASH", "WASH", "RINSE", "SPIN", "UNROLL"};
+
+static uint8_t cycleTypeCount(uint8_t type) {
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < g_fm7CycleCount; i++)
+    if (g_fm7Cycles[i].type == type) count++;
+  return count;
+}
+
+static String cycleDisplayName(uint8_t idx) {
+  if (idx >= g_fm7CycleCount) return "CYCLE";
+  uint8_t type = g_fm7Cycles[idx].type;
+  uint8_t number = 1;
+  for (uint8_t i = 0; i < idx; i++)
+    if (g_fm7Cycles[i].type == type) number++;
+  const char *prefix = type == CY_PREWASH ? "PREWASH"
+                     : type == CY_WASH ? "WASH"
+                     : type == CY_RINSE ? "RINSE"
+                     : type == CY_SPIN ? "SPIN"
+                     : type == CY_UNROLL ? "UNROLL"
+                     : "CYCLE";
+  char name[16];
+  snprintf(name, sizeof(name), "%s %u", prefix, number);
+  return String(name);
+}
+
+static void refreshCycleNames() {
+  for (uint8_t i = 0; i < g_fm7CycleCount; i++) {
+    Fm7CycleDef &c = g_fm7Cycles[i];
+    uint8_t number = 1;
+    for (uint8_t j = 0; j < i; j++)
+      if (g_fm7Cycles[j].type == c.type) number++;
+    const char *prefix = c.type == CY_PREWASH ? "PREWASH"
+                       : c.type == CY_WASH ? "WASH"
+                       : c.type == CY_RINSE ? "RINSE"
+                       : c.type == CY_SPIN ? "SPIN"
+                       : c.type == CY_UNROLL ? "UNROLL"
+                       : "CYCLE";
+    snprintf(c.name, sizeof(c.name), "%s %u", prefix, number);
+  }
+}
+
+static uint8_t nextCycleIndex(uint8_t current, int direction) {
+  if (g_fm7CycleCount == 0) return 0;
+  int idx = current;
+  for (uint8_t attempt = 0; attempt < g_fm7CycleCount; attempt++) {
+    idx = (idx + direction + g_fm7CycleCount) % g_fm7CycleCount;
+    if (idx >= 0 && idx < g_fm7CycleCount) return idx;
+  }
+  return 0;
+}
+
+static void loadNames() {
+  esp_err_t err = nvs_flash_init();
+  if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    nvs_flash_erase();
+    nvs_flash_init();
+  }
+  nvs_handle_t nvs;
+  if (nvs_open("fm7-hmi", NVS_READONLY, &nvs) != ESP_OK) return;
+  uint8_t cycleCount = 8;
+  if (nvs_get_u8(nvs, "ccount", &cycleCount) == ESP_OK)
+    g_fm7CycleCount = cycleCount <= FM7_MAX_CYCLE_LIBRARY ? cycleCount : 8;
+  for (uint8_t i = 0; i < kFm7ProgramCount; i++) {
+    char key[12];
+    snprintf(key, sizeof(key), "pname%02u", i);
+    char stored[16] = {};
+    size_t len = sizeof(stored);
+    if (nvs_get_str(nvs, key, stored, &len) == ESP_OK)
+      strncpy(g_fm7Programs[i].name, stored, sizeof(g_fm7Programs[i].name) - 1);
+    g_fm7Programs[i].name[sizeof(g_fm7Programs[i].name) - 1] = 0;
+  }
+  refreshCycleNames();
+  nvs_close(nvs);
+}
+
+static void saveCycleCount() {
+  nvs_handle_t nvs;
+  if (nvs_open("fm7-hmi", NVS_READWRITE, &nvs) == ESP_OK) {
+    nvs_set_u8(nvs, "ccount", g_fm7CycleCount);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+  }
+}
+
+static void saveName(NameTarget target) {
+  if (target == NAME_PROGRAM) {
+    Fm7ProgramDef &p = g_fm7Programs[editProg];
+    strncpy(p.name, nameBuffer, sizeof(p.name) - 1);
+    p.name[sizeof(p.name) - 1] = 0;
+    char key[12];
+    snprintf(key, sizeof(key), "pname%02u", editProg);
+    nvs_handle_t nvs;
+    if (nvs_open("fm7-hmi", NVS_READWRITE, &nvs) == ESP_OK) {
+      nvs_set_str(nvs, key, p.name);
+      nvs_commit(nvs);
+      nvs_close(nvs);
+    }
+  }
+  nameTarget = NAME_NONE;
+}
+
+static void startNameEdit(NameTarget target) {
+  nameTarget = target;
+  const char *name = target == NAME_PROGRAM
+                   ? g_fm7Programs[editProg].name
+                   : g_fm7Cycles[editCycleIdx].name;
+  strncpy(nameBuffer, name, sizeof(nameBuffer) - 1);
+  nameBuffer[sizeof(nameBuffer) - 1] = 0;
 }
 static String tempText(float f) {
   if (useFahrenheit) return String((int)lroundf(f)) + " F";
@@ -553,8 +685,9 @@ static void drawMenuFrame(lgfx::LovyanGFX *d, int ox) {
   d->setTextColor(COL_TEXT);
   d->drawString("MENU", SCR_W / 2 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
 
-  menuCard(d, R_M_PROG, ox, "PROGRAM SETUP", "CYCLES AND STEPS - EL6 STYLE", ID_M_PROG);
-  menuCard(d, R_M_SET, ox, "SETTINGS", "DISPLAY, UNITS, SOUND", ID_M_SET);
+  menuCard(d, R_M_PROG, ox, "PROGRAMS", "BUILD CYCLE SEQUENCES", ID_M_PROG);
+  menuCard(d, R_M_CYC, ox, "CYCLES", "CREATE AND EDIT CYCLES", ID_M_CYC);
+  menuCard(d, R_M_SET, ox, "SETTINGS", "DISPLAY OPTIONS", ID_M_SET);
 
   label9(d, SCR_W / 2 + ox, 420, "FM7 HMI  " FW_VERSION "  -  SIMULATOR BUILD",
          COL_DIM, textdatum_t::middle_center);
@@ -573,6 +706,7 @@ static void drawProgFrame(lgfx::LovyanGFX *d, int ox) {
   d->drawString(String("P") + (editProg + 1) + "  " + p.name,
                 (R_P_PREV.x + R_P_PREV.w + R_P_NEXT.x) / 2 + ox,
                 R_T_BACK.y + R_T_BACK.h / 2 + 1);
+  label9(d, 400 + ox, 122, "TAP PROGRAM NAME TO RENAME", COL_DIM, textdatum_t::middle_center);
 
   // cycle list
   if (p.count == 0) {
@@ -593,7 +727,8 @@ static void drawProgFrame(lgfx::LovyanGFX *d, int ox) {
     d->setFont(&fonts::FreeSansBold12pt7b);
     d->setTextDatum(textdatum_t::middle_left);
     d->setTextColor(sel ? COL_TEXT : COL_DIM);
-    d->drawString(String(idx + 1) + ".  " + c.name, rr.x + ox + 18, rr.y + rr.h / 2 + 1);
+    d->drawString(String("[") + (idx + 1) + "]  " + c.name,
+                  rr.x + ox + 18, rr.y + rr.h / 2 + 1);
     d->setTextDatum(textdatum_t::middle_right);
     d->setTextColor(COL_DIM);
     d->drawString(String(c.step_count) + (c.step_count == 1 ? " STEP" : " STEPS"),
@@ -629,6 +764,35 @@ static void drawCycleFrame(lgfx::LovyanGFX *d, int ox) {
   d->setTextColor(COL_TEXT);
   d->drawString(c.name, 144 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
 
+  for (uint8_t i = 0; i < c.step_count; i++) {
+    Rect tr = {16 + ox + i * 78, 132, 72, 34};
+    bool sel = (i == editStep);
+    d->fillRoundRect(tr.x, tr.y, tr.w, tr.h, 8,
+                     sel ? blend565(COL_ACCENT, COL_TEXT, 0.15f) : COL_PANEL);
+    d->drawRoundRect(tr.x, tr.y, tr.w, tr.h, 8, sel ? COL_ACCENT : COL_EDGE);
+    d->setFont(&fonts::FreeSansBold9pt7b);
+    d->setTextDatum(textdatum_t::middle_center);
+    d->setTextColor(sel ? COL_TEXT : COL_DIM);
+    d->drawString(String("[") + (i + 1) + "]", tr.x + tr.w / 2, tr.y + tr.h / 2 + 1);
+  }
+
+  d->fillRoundRect(16 + ox, 170, 220, 236, 10, COL_PANEL);
+  d->drawRoundRect(16 + ox, 170, 220, 236, 10, COL_EDGE);
+  label9(d, 126 + ox, 164, "STEPS", COL_DIM, textdatum_t::middle_center);
+  for (uint8_t i = 0; i < c.step_count; i++) {
+    Rect sr = cycStepRow(i);
+    sr.x += ox;
+    bool sel = (i == editStep);
+    d->fillRoundRect(sr.x, sr.y, sr.w, sr.h, 6,
+                     sel ? blend565(COL_PANEL_HI, COL_ACCENT, 0.28f) : COL_PANEL);
+    d->drawRoundRect(sr.x, sr.y, sr.w, sr.h, 6, sel ? COL_ACCENT : COL_EDGE);
+    d->setFont(&fonts::FreeSansBold9pt7b);
+    d->setTextDatum(textdatum_t::middle_left);
+    d->setTextColor(sel ? COL_TEXT : COL_DIM);
+    d->drawString(String("[") + (i + 1) + "]  " + fm7StepName(c.steps[i]),
+                  sr.x + 10, sr.y + sr.h / 2 + 1);
+  }
+
   drawButton(d, R_C_SPREV, ox, "<", COL_PANEL_HI, ID_STEP_PREV, &fonts::FreeSansBold12pt7b,
              editStep > 0);
   drawButton(d, R_C_SNEXT, ox, ">", COL_PANEL_HI, ID_STEP_NEXT, &fonts::FreeSansBold12pt7b,
@@ -663,6 +827,92 @@ static void drawCycleFrame(lgfx::LovyanGFX *d, int ox) {
          "SHARED CYCLE - EDITS AFFECT ALL PROGRAMS", COL_DIM, textdatum_t::middle_right);
 }
 
+// ------------------------------------------------------------ name keyboard
+static void drawNameKeyboard(lgfx::LovyanGFX *d) {
+  d->fillRoundRect(8, 64, 784, 408, 16, blend565(COL_BG, COL_PANEL, 0.35f));
+  d->drawRoundRect(8, 64, 784, 408, 16, COL_EDGE);
+
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(COL_TEXT);
+  d->drawString(nameTarget == NAME_PROGRAM ? "RENAME PROGRAM" : "RENAME CYCLE",
+                30, 92);
+
+  d->fillRoundRect(30, 112, 740, 54, 10, COL_PANEL_HI);
+  d->drawRoundRect(30, 112, 740, 54, 10, COL_ACCENT);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_left);
+  d->setTextColor(COL_TEXT);
+  d->drawString(nameBuffer, 48, 139);
+
+  static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-. ";
+  for (uint8_t i = 0; i < 40; i++) {
+    int col = i % 8;
+    int row = i / 8;
+    Rect r = {30 + col * 92, 174 + row * 48, 84, 42};
+    drawButton(d, r, 0, String(chars[i]).c_str(), COL_PANEL_HI, ID_KB_BASE + i,
+               &fonts::FreeSansBold12pt7b);
+  }
+
+  drawButton(d, {30, 422, 180, 44}, 0, "BACKSPACE", COL_PANEL_HI, ID_NAME_BACKSPACE,
+             &fonts::FreeSansBold12pt7b);
+  drawButton(d, {310, 422, 180, 44}, 0, "CANCEL", RGB565(120, 40, 40), ID_NAME_CANCEL,
+             &fonts::FreeSansBold12pt7b);
+  drawButton(d, {590, 422, 180, 44}, 0, "SAVE", COL_START, ID_NAME_SAVE,
+             &fonts::FreeSansBold12pt7b);
+}
+
+// ---------------------------------------------------------- cycle library
+static Rect libRow(int column, int row) { return {16 + column * 154, 180 + row * 42, 146, 38}; }
+
+static void drawCycleLibraryFrame(lgfx::LovyanGFX *d, int ox) {
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString("CYCLE LIBRARY", SCR_W / 2 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  static const uint8_t types[] = {CY_PREWASH, CY_WASH, CY_RINSE, CY_SPIN, CY_UNROLL};
+  for (int col = 0; col < 5; col++) {
+    Rect cr = {16 + col * 154, 140, 146, 34};
+    bool typeSel = types[col] == cycleLibType;
+    d->fillRoundRect(cr.x + ox, cr.y, cr.w, cr.h, 8,
+                     typeSel ? blend565(COL_PANEL_HI, COL_ACCENT, 0.25f) : COL_PANEL);
+    d->drawRoundRect(cr.x + ox, cr.y, cr.w, cr.h, 8, typeSel ? COL_ACCENT : COL_EDGE);
+    d->setFont(&fonts::FreeSansBold9pt7b);
+    d->setTextDatum(textdatum_t::middle_center);
+    d->setTextColor(typeSel ? COL_TEXT : COL_DIM);
+    d->drawString(kCycleTypeNames[col], cr.x + ox + cr.w / 2, cr.y + cr.h / 2 + 1);
+
+    d->fillRoundRect(cr.x + ox, 180, cr.w, 224, 8, COL_PANEL);
+    d->drawRoundRect(cr.x + ox, 180, cr.w, 224, 8, typeSel ? COL_ACCENT : COL_EDGE);
+
+    uint8_t visible = 0;
+    for (uint8_t idx = 0; idx < g_fm7CycleCount && visible < 5; idx++) {
+      if (g_fm7Cycles[idx].type != types[col]) continue;
+      Rect rr = libRow(col, visible++);
+      bool sel = idx == cycleLibSel;
+      d->fillRoundRect(rr.x + ox, rr.y, rr.w, rr.h, 6,
+                       sel ? blend565(COL_PANEL_HI, COL_ACCENT, 0.25f) : COL_PANEL_HI);
+      d->drawRoundRect(rr.x + ox, rr.y, rr.w, rr.h, 6, sel ? COL_ACCENT : COL_EDGE);
+      d->setFont(&fonts::FreeSansBold9pt7b);
+      d->setTextDatum(textdatum_t::middle_center);
+      d->setTextColor(sel ? COL_TEXT : COL_DIM);
+      d->drawString(g_fm7Cycles[idx].name, rr.x + ox + rr.w / 2, rr.y + rr.h / 2 + 1);
+    }
+  }
+
+  bool hasSel = g_fm7CycleCount > 0 &&
+                cycleLibSel < g_fm7CycleCount &&
+                g_fm7Cycles[cycleLibSel].type == cycleLibType;
+  drawButton(d, {16, 414, 148, 56}, ox, "ADD", COL_START, ID_LIB_ADD,
+             &fonts::FreeSansBold12pt7b, g_fm7CycleCount < FM7_MAX_CYCLE_LIBRARY);
+  drawButton(d, {176, 414, 148, 56}, ox, "DELETE", RGB565(120, 40, 40), ID_LIB_DEL,
+             &fonts::FreeSansBold12pt7b, hasSel);
+  drawButton(d, {336, 414, 148, 56}, ox, "EDIT", COL_ACCENT, ID_LIB_EDIT,
+             &fonts::FreeSansBold12pt7b, hasSel);
+}
+
 // ----------------------------------------------------------- settings frame
 static void drawSettingsFrame(lgfx::LovyanGFX *d, int ox) {
   drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
@@ -689,6 +939,7 @@ static void drawFrame(lgfx::LovyanGFX *d, int8_t f, int ox) {
     case F_PROG:     drawProgFrame(d, ox); break;
     case F_SETTINGS: drawSettingsFrame(d, ox); break;
     case F_CYCLE:    drawCycleFrame(d, ox); break;
+    case F_CYCLES:   drawCycleLibraryFrame(d, ox); break;
   }
 }
 
@@ -734,7 +985,9 @@ static void drawScreen(float dt) {
   }
 
   drawHeader(d);
+  if (nameTarget != NAME_NONE) drawNameKeyboard(d);
   if (useCanvas) canvas.pushSprite(0, 0);
+  displayDirty = false;
 }
 
 // ------------------------------------------------------------------- editing
@@ -782,6 +1035,17 @@ static void clampProgView(const Fm7ProgramDef &p) {
 
 // -------------------------------------------------------------- interaction
 static int hitTest(int x, int y) {
+  if (nameTarget != NAME_NONE) {
+    if (Rect{30, 422, 180, 44}.contains(x, y)) return ID_NAME_BACKSPACE;
+    if (Rect{310, 422, 180, 44}.contains(x, y)) return ID_NAME_CANCEL;
+    if (Rect{590, 422, 180, 44}.contains(x, y)) return ID_NAME_SAVE;
+    for (uint8_t i = 0; i < 40; i++) {
+      Rect r = {30 + (i % 8) * 92, 174 + (i / 8) * 48, 84, 42};
+      if (r.contains(x, y)) return ID_KB_BASE + i;
+    }
+    return -1;
+  }
+
   if (R_SIMCHIP.contains(x, y)) return ID_SIM;
 
   switch (curFrame) {
@@ -802,6 +1066,7 @@ static int hitTest(int x, int y) {
     case F_MENU:
       if (R_T_BACK.contains(x, y)) return ID_BACK;
       if (R_M_PROG.contains(x, y)) return ID_M_PROG;
+      if (R_M_CYC.contains(x, y)) return ID_M_CYC;
       if (R_M_SET.contains(x, y)) return ID_M_SET;
       break;
     case F_PROG: {
@@ -810,6 +1075,7 @@ static int hitTest(int x, int y) {
       if (R_P_NEXT.contains(x, y)) return ID_P_NEXT;
       if (R_P_SCRUP.contains(x, y)) return ID_SCROLL_UP;
       if (R_P_SCRDN.contains(x, y)) return ID_SCROLL_DN;
+      if (Rect{140, 76, 588, 54}.contains(x, y)) return ID_P_RENAME;
       for (int r = 0; r < PROG_VIS_ROWS; r++)
         if (progRow(r).contains(x, y)) return ID_ROW_BASE + r;
       for (int i = 0; i < 5; i++)
@@ -822,11 +1088,37 @@ static int hitTest(int x, int y) {
       if (R_C_SNEXT.contains(x, y)) return ID_STEP_NEXT;
       if (R_C_SADD.contains(x, y)) return ID_STEP_ADD;
       if (R_C_SDEL.contains(x, y)) return ID_STEP_DEL;
+      Fm7CycleDef &c = g_fm7Cycles[editCycleIdx];
+      for (uint8_t i = 0; i < c.step_count; i++)
+        if (cycStepRow(i).contains(x, y))
+          return ID_STEP_TAB_BASE + i;
+      for (uint8_t i = 0; i < c.step_count; i++)
+        if (Rect{16 + i * 78, 132, 72, 34}.contains(x, y))
+          return ID_STEP_TAB_BASE + i;
       for (int i = 0; i < 6; i++) {
         Rect r = cycRow(i);
         if (rowMinus(r).contains(x, y)) return ID_SP_BASE + i * 2;
         if (rowPlus(r).contains(x, y)) return ID_SP_BASE + i * 2 + 1;
       }
+      break;
+    }
+    case F_CYCLES: {
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      static const uint8_t types[] = {CY_PREWASH, CY_WASH, CY_RINSE, CY_SPIN, CY_UNROLL};
+      for (int col = 0; col < 5; col++) {
+        Rect cr = {16 + col * 154, 140, 146, 34};
+        if (cr.contains(x, y)) return ID_LIB_TYPE_BASE + col;
+        uint8_t visible = 0;
+        for (uint8_t idx = 0; idx < g_fm7CycleCount; idx++) {
+          if (g_fm7Cycles[idx].type != types[col] || visible >= 5) continue;
+          if (libRow(col, visible).contains(x, y))
+            return ID_LIB_ROW_BASE + idx;
+          visible++;
+        }
+      }
+      if (Rect{16, 414, 148, 56}.contains(x, y)) return ID_LIB_ADD;
+      if (Rect{176, 414, 148, 56}.contains(x, y)) return ID_LIB_DEL;
+      if (Rect{336, 414, 148, 56}.contains(x, y)) return ID_LIB_EDIT;
       break;
     }
     case F_SETTINGS: {
@@ -854,6 +1146,22 @@ static void activate(int id) {
   btnLit[id] = 1.0f;
 
   switch (id) {
+    // ---- name keyboard
+    case ID_NAME_BACKSPACE: {
+      size_t n = strlen(nameBuffer);
+      if (n) nameBuffer[n - 1] = 0;
+      break;
+    }
+    case ID_NAME_CANCEL:
+      nameTarget = NAME_NONE;
+      break;
+    case ID_NAME_SAVE:
+      saveName(nameTarget);
+      break;
+    case ID_P_RENAME:
+      startNameEdit(NAME_PROGRAM);
+      break;
+
     // ---- machine control
     case ID_START:   machineCmd(C_START); break;
     case ID_PAUSE:
@@ -889,9 +1197,15 @@ static void activate(int id) {
       progSel = 0; progScroll = 0;
       menuTarget = F_PROG;
       break;
+    case ID_M_CYC:
+      cycleLibSel = 0;
+      cycleLibScroll = 0;
+      menuTarget = F_CYCLES;
+      break;
     case ID_M_SET:  menuTarget = F_SETTINGS; break;
     case ID_BACK:
-      if (curFrame == F_CYCLE) menuTarget = F_PROG;
+      if (curFrame == F_CYCLE) menuTarget = cycleEditorReturn;
+      else if (curFrame == F_CYCLES) menuTarget = F_MENU;
       else if (curFrame == F_PROG || curFrame == F_SETTINGS) menuTarget = F_MENU;
       else menuTarget = -1;
       break;
@@ -910,8 +1224,8 @@ static void activate(int id) {
     case ID_CYC_PREV: case ID_CYC_NEXT: {
       Fm7ProgramDef &p = g_fm7Programs[editProg];
       if (p.count) {
-        int d = (id == ID_CYC_NEXT) ? 1 : kFm7CycleCount - 1;
-        p.cycles[progSel] = (p.cycles[progSel] + d) % kFm7CycleCount;
+        int d = (id == ID_CYC_NEXT) ? 1 : -1;
+        p.cycles[progSel] = nextCycleIndex(p.cycles[progSel], d);
       }
       break;
     }
@@ -942,11 +1256,66 @@ static void activate(int id) {
       if (p.count) {
         editCycleIdx = p.cycles[progSel] % kFm7CycleCount;
         editStep = 0;
+        cycleEditorReturn = F_PROG;
         menuTarget = F_CYCLE;
       }
       break;
     }
 
+    // ---- cycle library
+    case ID_LIB_UP:
+      if (cycleLibScroll > 0) cycleLibScroll--;
+      break;
+    case ID_LIB_DN:
+      if (cycleLibScroll < g_fm7CycleCount - 5) cycleLibScroll++;
+      break;
+    case ID_LIB_ADD: {
+      if (g_fm7CycleCount < FM7_MAX_CYCLE_LIBRARY) {
+        uint8_t idx = g_fm7CycleCount++;
+        Fm7CycleDef &c = g_fm7Cycles[idx];
+        c.type = cycleLibType;
+        c.step_count = 1;
+        c.steps[0] = {0, 0, 0, END_TIME, 0, 10, 0};
+        for (uint8_t s = 1; s < FM7_MAX_STEPS; s++)
+          c.steps[s] = {0, 0, 0, END_TIME, 0, 0, 0};
+        cycleLibSel = idx;
+        refreshCycleNames();
+        saveCycleCount();
+      }
+      break;
+    }
+    case ID_LIB_DEL: {
+      if (g_fm7CycleCount > 0 && cycleLibSel < g_fm7CycleCount) {
+        uint8_t removed = cycleLibSel;
+        for (uint8_t i = removed; i + 1 < g_fm7CycleCount; i++)
+          g_fm7Cycles[i] = g_fm7Cycles[i + 1];
+        g_fm7CycleCount--;
+        g_fm7Cycles[g_fm7CycleCount] = {};
+
+        for (uint8_t p = 0; p < kFm7ProgramCount; p++) {
+          Fm7ProgramDef &pd = g_fm7Programs[p];
+          uint8_t out = 0;
+          for (uint8_t i = 0; i < pd.count; i++) {
+            if (pd.cycles[i] == removed) continue;
+            if (pd.cycles[i] > removed) pd.cycles[i]--;
+            pd.cycles[out++] = pd.cycles[i];
+          }
+          pd.count = out;
+        }
+        if (cycleLibSel >= g_fm7CycleCount) cycleLibSel = g_fm7CycleCount ? g_fm7CycleCount - 1 : 0;
+        refreshCycleNames();
+        saveCycleCount();
+      }
+      break;
+    }
+    case ID_LIB_EDIT:
+      if (g_fm7CycleCount > 0) {
+        editCycleIdx = cycleLibSel;
+        editStep = 0;
+        cycleEditorReturn = F_CYCLES;
+        menuTarget = F_CYCLE;
+      }
+      break;
     // ---- step editor
     case ID_STEP_PREV: if (editStep > 0) editStep--; break;
     case ID_STEP_NEXT:
@@ -973,7 +1342,27 @@ static void activate(int id) {
     }
 
     default:
-      if (id >= ID_ROW_BASE && id < ID_ROW_BASE + PROG_VIS_ROWS) {
+      if (id >= ID_LIB_ROW_BASE && id < ID_LIB_ROW_BASE + FM7_MAX_CYCLE_LIBRARY) {
+        int idx = id - ID_LIB_ROW_BASE;
+        if (idx < g_fm7CycleCount) cycleLibSel = idx;
+      } else if (id >= ID_LIB_TYPE_BASE && id < ID_LIB_TYPE_BASE + 5) {
+        static const uint8_t types[] = {CY_PREWASH, CY_WASH, CY_RINSE, CY_SPIN, CY_UNROLL};
+        cycleLibType = types[id - ID_LIB_TYPE_BASE];
+        cycleLibSel = 0;
+        for (uint8_t i = 0; i < g_fm7CycleCount; i++)
+          if (g_fm7Cycles[i].type == cycleLibType) { cycleLibSel = i; break; }
+      } else if (id >= ID_KB_BASE && id < ID_KB_BASE + 40) {
+        static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-. ";
+        size_t n = strlen(nameBuffer);
+        if (n < sizeof(nameBuffer) - 1) {
+          nameBuffer[n] = chars[id - ID_KB_BASE];
+          nameBuffer[n + 1] = 0;
+        }
+      } else if (id >= ID_STEP_TAB_BASE && id < ID_STEP_TAB_BASE + FM7_MAX_STEPS) {
+        int tab = id - ID_STEP_TAB_BASE;
+        Fm7CycleDef &c = g_fm7Cycles[editCycleIdx];
+        if (tab < c.step_count) editStep = tab;
+      } else if (id >= ID_ROW_BASE && id < ID_ROW_BASE + PROG_VIS_ROWS) {
         int idx = progScroll + (id - ID_ROW_BASE);
         if (idx < g_fm7Programs[editProg].count) progSel = idx;
       } else if (id >= ID_SP_BASE && id < ID_SP_BASE + 12) {
@@ -988,6 +1377,7 @@ static void activate(int id) {
 
   // table edits must be re-synced to the STM32 controller
   if ((id >= ID_CYC_PREV && id <= ID_CYC_DEL) ||
+      id == ID_LIB_ADD || id == ID_LIB_DEL ||
       id == ID_STEP_ADD || id == ID_STEP_DEL ||
       (id >= ID_SP_BASE && id < ID_SP_BASE + 12)) {
     g_link.markDirty();
@@ -1006,11 +1396,20 @@ static void pollTouch() {
   if (down && !wasDown) {
     if (trans >= 1.0f) {                 // ignore touches mid-transition
       heldId = hitTest(tx, ty);
-      if (heldId >= 0) { activate(heldId); pressMs = now; lastRepeat = now; }
+      if (heldId >= 0) {
+        activate(heldId);
+        displayDirty = true;
+        pressMs = now;
+        lastRepeat = now;
+      }
     }
   } else if (down && heldId >= 0 && repeatable(heldId)) {
     if (now - pressMs > 450 && now - lastRepeat > 140) {
-      if (hitTest(tx, ty) == heldId) { activate(heldId); lastRepeat = now; }
+      if (hitTest(tx, ty) == heldId) {
+        activate(heldId);
+        displayDirty = true;
+        lastRepeat = now;
+      }
     }
   } else if (!down) {
     heldId = -1;
@@ -1034,6 +1433,7 @@ void setup() {
 
   sim.begin();
   g_link.begin();
+  loadNames();
   Serial.println("FM7 HMI " FW_VERSION " (EL6 programs + STM32 link)");
 }
 

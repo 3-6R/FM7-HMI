@@ -30,6 +30,7 @@ static_assert(sizeof(Fm7StepDef) == 9, "Unexpected step layout");
 
 constexpr uint8_t FM7_MAX_STEPS  = 8;   // steps per cycle
 constexpr uint8_t FM7_MAX_CYCLES = 12;  // cycles per program
+constexpr uint8_t FM7_MAX_CYCLE_LIBRARY = 24;
 
 struct Fm7CycleDef {
   char     name[16];  // display only, never sent over the link
@@ -46,7 +47,7 @@ struct Fm7ProgramDef {
 
 // ------------------------------------------------------------- cycle library
 // "SPIN 9" is the reserved drain-only cycle, as in EL6.
-static Fm7CycleDef g_fm7Cycles[] = {
+static Fm7CycleDef g_fm7Cycles[FM7_MAX_CYCLE_LIBRARY] = {
   // 0                                  fill dr ch  end        cm  s  rpm
   {"PREWASH 1",  CY_PREWASH, 3, {{1,0,0, END_LEVEL, 12,  0, 45},
                                  {0,0,1, END_TIME,   0,  8, 45},
@@ -77,7 +78,8 @@ static Fm7CycleDef g_fm7Cycles[] = {
   // 7
   {"UNROLL 1",   CY_UNROLL,  1, {{0,0,0, END_TIME,   0, 15, 45}}},
 };
-constexpr uint8_t kFm7CycleCount = sizeof(g_fm7Cycles) / sizeof(g_fm7Cycles[0]);
+constexpr uint8_t kFm7CycleCount = FM7_MAX_CYCLE_LIBRARY;
+static uint8_t g_fm7CycleCount = 8;
 
 // ----------------------------------------------------------------- programs
 static Fm7ProgramDef g_fm7Programs[] = {
@@ -89,6 +91,28 @@ static Fm7ProgramDef g_fm7Programs[] = {
   {"RINSE + SPIN", 5, {3,5,3,6,7}},
   {"EXTRACT ONLY", 2, {6,7}},
   {"SANITIZE",    11, {0,5,2,5,3,5,3,5,3,6,7}},
+  {"PROGRAM 09",    0, {}},
+  {"PROGRAM 10",    0, {}},
+  {"PROGRAM 11",    0, {}},
+  {"PROGRAM 12",    0, {}},
+  {"PROGRAM 13",    0, {}},
+  {"PROGRAM 14",    0, {}},
+  {"PROGRAM 15",    0, {}},
+  {"PROGRAM 16",    0, {}},
+  {"PROGRAM 17",    0, {}},
+  {"PROGRAM 18",    0, {}},
+  {"PROGRAM 19",    0, {}},
+  {"PROGRAM 20",    0, {}},
+  {"PROGRAM 21",    0, {}},
+  {"PROGRAM 22",    0, {}},
+  {"PROGRAM 23",    0, {}},
+  {"PROGRAM 24",    0, {}},
+  {"PROGRAM 25",    0, {}},
+  {"PROGRAM 26",    0, {}},
+  {"PROGRAM 27",    0, {}},
+  {"PROGRAM 28",    0, {}},
+  {"PROGRAM 29",    0, {}},
+  {"PROGRAM 30",    0, {}},
 };
 constexpr uint8_t kFm7ProgramCount = sizeof(g_fm7Programs) / sizeof(g_fm7Programs[0]);
 

@@ -6,8 +6,8 @@
 //
 //   ESP32-S3 N16R8 (HMI)                 NUCLEO-H563ZI (controller)
 //   --------------------                 --------------------------
-//   GPIO17  UART1 TX  ------------------>  PD6  USART2 RX   (Zio CN9)
-//   GPIO18  UART1 RX  <------------------  PD5  USART2 TX   (Zio CN9)
+//   GPIO17  UART1 TX  ------------------>  PD6  USART2 RX
+//   GPIO18  UART1 RX  <------------------  PD5  USART2 TX
 //   GND     ----------------------------  GND
 //
 //   (NUCLEO PD8/PD9 = USART3 are reserved for the ST-LINK virtual COM port.)

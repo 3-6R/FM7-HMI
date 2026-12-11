@@ -47,9 +47,8 @@ public:
         bool wasUp = up();
         memcpy(&st, parser_.payload, sizeof(Fm7Status));
         lastStatusMs_ = now;
-        if (!wasUp) { dirty_ = true; syncPos_ = -1; }   // fresh link: full sync
+        if (!wasUp) { dirty_ = true; syncPos_ = -1; }
       }
-      // T_ACK frames are informational; nothing to do yet.
     }
 
     // table sync, one frame per tick
@@ -76,7 +75,7 @@ private:
   // Sync sequence: per cycle (meta + its steps), then the programs.
   // Returns false when pos is past the end of the sequence.
   bool sendSyncMessage(int pos) {
-    for (uint8_t c = 0; c < kFm7CycleCount; c++) {
+    for (uint8_t c = 0; c < g_fm7CycleCount; c++) {
       const Fm7CycleDef &cd = g_fm7Cycles[c];
       if (pos == 0) {
         uint8_t p[3] = {c, cd.type, cd.step_count};
