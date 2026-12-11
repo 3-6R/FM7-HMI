@@ -11,6 +11,9 @@
 #define PIN_LINK_TX   PD5   // -> ESP32 GPIO18 (RX)
 #define PIN_LINK_RX   PD6   // <- ESP32 GPIO17 (TX)
 
+// ---- terminal on NUCLEO ST-LINK virtual COM (USART3, PD8/PD9) --------------
+// Arduino Serial uses PD8 TX / PD9 RX on COM3 at 115200 baud.
+
 // ---- digital outputs (relay / SSR drivers, active HIGH) -------------------
 #define PIN_OUT_FILL_COLD  PE2   // cold water fill valve
 #define PIN_OUT_FILL_HOT   PE4   // hot water fill valve (reserved)

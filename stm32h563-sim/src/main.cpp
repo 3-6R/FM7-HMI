@@ -31,6 +31,18 @@ static uint32_t lastUpdate = 0;
 static uint32_t lastTransmit = 0;
 static uint32_t lastByte = 0;
 static uint32_t ledFlash = 0;
+static uint8_t lastAlarm = A_NONE;
+
+struct AlarmLogEntry {
+  uint32_t ms;
+  uint8_t alarm;
+};
+static AlarmLogEntry alarmLog[32];
+static uint8_t alarmLogCount = 0;
+static uint8_t alarmLogNext = 0;
+
+static char terminalLine[64];
+static uint8_t terminalLineLen = 0;
 
 static const uint8_t kOutPins[12] = {
   PIN_OUT_FILL_COLD, PIN_OUT_FILL_HOT, PIN_OUT_DRAIN, PIN_OUT_DOOR_LOCK,
@@ -47,6 +59,190 @@ static void sendFrame(uint8_t type, const void *payload, uint8_t length) {
 static void sendAck(uint8_t command, uint8_t result) {
   const uint8_t acknowledgement[2] = {command, result};
   sendFrame(T_ACK, acknowledgement, sizeof(acknowledgement));
+}
+
+static const char *alarmName(uint8_t alarm) {
+  static const char *names[] = {
+    "NONE", "LEVEL SENSOR", "OVER TEMP", "TEMP WATCHDOG",
+    "FILL WATCHDOG", "VFD FAULT", "DOOR FAULT",
+    "DRAIN FAULT", "SERVICE DUE"
+  };
+  if (alarm < sizeof(names) / sizeof(names[0])) return names[alarm];
+  return "UNKNOWN";
+}
+
+static void addAlarmLog(uint8_t alarm) {
+  if (alarm == A_NONE) return;
+  alarmLog[alarmLogNext] = {millis(), alarm};
+  alarmLogNext = (alarmLogNext + 1) % 32;
+  if (alarmLogCount < 32) alarmLogCount++;
+  Serial.print("[ALARM ");
+  Serial.print(millis());
+  Serial.print(" ms] ");
+  Serial.println(alarmName(alarm));
+}
+
+static void printAlarmLog() {
+  Serial.print("ALARM LOG: ");
+  Serial.print(alarmLogCount);
+  Serial.println(" entries");
+  if (alarmLogCount == 0) {
+    Serial.println("(empty)");
+    return;
+  }
+  uint8_t start = alarmLogCount < 32 ? 0 : alarmLogNext;
+  for (uint8_t i = 0; i < alarmLogCount; i++) {
+    uint8_t index = (start + i) % 32;
+    Serial.print("  ");
+    Serial.print(alarmLog[index].ms);
+    Serial.print(" ms  ");
+    Serial.println(alarmName(alarmLog[index].alarm));
+  }
+}
+
+static void printStatus() {
+  Serial.println("FM7 STATUS");
+  Serial.print("  state=");
+  Serial.print(ctl.st.state);
+  Serial.print(" alarm=");
+  Serial.print(alarmName(ctl.st.alarm));
+  Serial.print(" program=");
+  Serial.print(ctl.st.program);
+  Serial.print(" cycle=");
+  Serial.print(ctl.st.cycle_idx);
+  Serial.print("/");
+  Serial.print(ctl.st.cycle_total);
+  Serial.print(" step=");
+  Serial.print(ctl.st.step);
+  Serial.print("/");
+  Serial.println(ctl.st.step_total);
+  Serial.print("  rpm=");
+  Serial.print(ctl.st.rpm);
+  Serial.print(" rpm target=");
+  Serial.print(ctl.st.rpm_target);
+  Serial.print(" level=");
+  Serial.print(ctl.st.level_cm);
+  Serial.print(" temp=");
+  Serial.print(ctl.st.temp_f);
+  Serial.print(" progress=");
+  Serial.print(ctl.st.progress_pct);
+  Serial.println("%");
+  Serial.print("  outputs=0x");
+  Serial.println(ctl.st.outputs, HEX);
+  Serial.print("  inputs=0x");
+  Serial.print(ctl.st.inputs, HEX);
+  Serial.print(" level_raw=");
+  Serial.print(ctl.st.level_raw);
+  Serial.print(" temp_raw=");
+  Serial.println(ctl.st.temp_raw);
+}
+
+static void printTerminalHelp() {
+  Serial.println("FM7 TERMINAL COMMANDS");
+  Serial.println("  help                 show commands");
+  Serial.println("  status               print machine status");
+  Serial.println("  start                start selected program");
+  Serial.println("  stop                 stop/return to idle");
+  Serial.println("  pause                pause or resume");
+  Serial.println("  advance              advance to next cycle");
+  Serial.println("  prog <1..30>        select program");
+  Serial.println("  alarm <1..8>        inject alarm");
+  Serial.println("  clear                clear active alarm");
+  Serial.println("  output <0..11> <0|1> set idle service output");
+  Serial.println("  ping                 ping controller");
+  Serial.println("  log                  print alarm log");
+  Serial.println("  logclear             clear alarm log");
+  Serial.println("  raw                  print raw status values");
+}
+
+static void handleTerminalLine() {
+  terminalLine[terminalLineLen] = 0;
+  if (terminalLineLen == 0) return;
+
+  int a = 0, b = 0;
+  if (!strcmp(terminalLine, "help")) {
+    printTerminalHelp();
+  } else if (!strcmp(terminalLine, "status")) {
+    printStatus();
+  } else if (!strcmp(terminalLine, "start")) {
+    ctl.command(C_START);
+    Serial.println("OK start");
+  } else if (!strcmp(terminalLine, "stop")) {
+    ctl.command(C_STOP);
+    Serial.println("OK stop");
+  } else if (!strcmp(terminalLine, "pause")) {
+    if (ctl.st.state == S_PAUSED) {
+      ctl.command(C_START);
+      Serial.println("OK resume");
+    } else {
+      ctl.command(C_PAUSE);
+      Serial.println("OK pause");
+    }
+  } else if (!strcmp(terminalLine, "advance")) {
+    ctl.command(C_ADVANCE);
+    Serial.println("OK advance");
+  } else if (sscanf(terminalLine, "prog %d", &a) == 1) {
+    if (a >= 1 && a <= kFm7ProgramCount) {
+      ctl.command(C_SELECT_PROG, (uint8_t)a);
+      Serial.print("OK program=");
+      Serial.println(a);
+    } else {
+      Serial.println("ERROR program out of range");
+    }
+  } else if (sscanf(terminalLine, "alarm %d", &a) == 1) {
+    if (a >= 1 && a <= A_SERVICE) {
+      ctl.injectAlarm((uint8_t)a);
+      lastAlarm = (uint8_t)a;
+      addAlarmLog((uint8_t)a);
+      Serial.print("OK alarm=");
+      Serial.println(alarmName((uint8_t)a));
+    } else {
+      Serial.println("ERROR alarm out of range");
+    }
+  } else if (!strcmp(terminalLine, "clear")) {
+    ctl.command(C_CLEAR_ALARM);
+    Serial.println("OK alarm clear");
+  } else if (sscanf(terminalLine, "output %d %d", &a, &b) == 2) {
+    if (a >= 0 && a <= 11 && (b == 0 || b == 1)) {
+      ctl.command(C_SET_OUTPUT, (uint8_t)((a << 1) | b));
+      Serial.println("OK output set");
+    } else {
+      Serial.println("ERROR output syntax");
+    }
+  } else if (!strcmp(terminalLine, "ping")) {
+    ctl.command(C_PING);
+    Serial.println("OK ping");
+  } else if (!strcmp(terminalLine, "log")) {
+    printAlarmLog();
+  } else if (!strcmp(terminalLine, "logclear")) {
+    alarmLogCount = 0;
+    alarmLogNext = 0;
+    Serial.println("OK alarm log cleared");
+  } else if (!strcmp(terminalLine, "raw")) {
+    Serial.print("level_raw=");
+    Serial.print(ctl.st.level_raw);
+    Serial.print(" temp_raw=");
+    Serial.print(ctl.st.temp_raw);
+    Serial.print(" inputs=0x");
+    Serial.print(ctl.st.inputs, HEX);
+    Serial.print(" outputs=0x");
+    Serial.println(ctl.st.outputs, HEX);
+  } else {
+    Serial.println("ERROR unknown command (type help)");
+  }
+}
+
+static void pollTerminal() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      handleTerminalLine();
+      terminalLineLen = 0;
+    } else if (terminalLineLen < sizeof(terminalLine) - 1) {
+      terminalLine[terminalLineLen++] = c;
+    }
+  }
 }
 
 // Drive every output bit onto its pin; DAC follows the commanded drum speed.
@@ -144,13 +340,17 @@ void setup() {
   analogReadResolution(12);
   analogWriteResolution(8);
 
+  Serial.begin(115200);
   Link.begin(FM7L_BAUD);
   ctl.begin();
+  Serial.println("FM7 STM32 terminal ready");
+  printTerminalHelp();
 }
 
 void loop() {
   const uint32_t now = millis();
 
+  pollTerminal();
   if (now - lastByte > 100) parser.reset();
 
   while (Link.available()) {
@@ -166,6 +366,10 @@ void loop() {
     ctl.update(dt);
     readInputs();
     applyOutputs();
+
+    if (ctl.st.alarm != A_NONE && ctl.st.alarm != lastAlarm)
+      addAlarmLog(ctl.st.alarm);
+    lastAlarm = ctl.st.alarm;
 
     digitalWrite(LED_GREEN, ctl.st.state == S_RUN ? HIGH : LOW);
     digitalWrite(LED_RED, ctl.st.state == S_ALARM ? HIGH : LOW);
