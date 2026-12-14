@@ -12,8 +12,8 @@
 #pragma once
 #include <Arduino.h>
 #include "board_pins.h"
-#include "fm7_link.h"
-#include "fm7_model.h"
+#include "../../common/fm7_link.h"
+#include "../../common/fm7_model.h"
 
 class Fm7LinkClient {
 public:

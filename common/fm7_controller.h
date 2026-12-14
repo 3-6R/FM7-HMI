@@ -36,6 +36,12 @@ struct Fm7SimView {
   float temp_actual  = 72;
 };
 
+struct Fm7SimCheckpoint {
+  uint8_t state, alarm, program, cycle, step, cooldown;
+  int8_t lastDir;
+  float level, temp, rpm, phase, stepTimer, watchdogTimer, coolTimer, stepLevel;
+};
+
 class Fm7Controller {
 public:
   Fm7Status  st{};
@@ -85,6 +91,59 @@ public:
   }
 
   const Fm7ProgramDef &program() const { return g_fm7Programs[(st.program - 1) % kFm7ProgramCount]; }
+
+  Fm7SimCheckpoint checkpoint() const {
+    Fm7SimCheckpoint c{};
+    c.state = st.state; c.alarm = st.alarm; c.program = st.program;
+    c.cycle = ci_; c.step = si_; c.cooldown = cooldown_;
+    c.lastDir = lastDir_;
+    c.level = level_; c.temp = temp_; c.rpm = rpm_;
+    c.phase = fmodf(phase_, 36.0f); c.stepTimer = maxF(stepTimer_, 0);
+    c.watchdogTimer = wdTimer_;
+    c.coolTimer = constrainF(coolTimer_, 0, kCoolDownHold); c.stepLevel = stepLevel0_;
+    return c;
+  }
+
+  static bool validCheckpoint(const Fm7SimCheckpoint &c) {
+    if ((c.state != S_RUN && c.state != S_PAUSED && c.state != S_ALARM) ||
+        (c.state == S_ALARM ? (c.alarm == A_NONE || c.alarm > A_SERVICE)
+                            : c.alarm != A_NONE) ||
+        c.program < 1 || c.program > kFm7ProgramCount || c.cooldown > 1 ||
+        c.lastDir < -1 || c.lastDir > 1) return false;
+    const Fm7ProgramDef &p = g_fm7Programs[c.program - 1];
+    if (!p.count || p.count > FM7_MAX_CYCLES || c.cycle >= p.count ||
+        p.cycles[c.cycle] >= g_fm7CycleCount) return false;
+    const Fm7CycleDef &cy = g_fm7Cycles[p.cycles[c.cycle]];
+    if (!cy.step_count || cy.step_count > FM7_MAX_STEPS || c.step >= cy.step_count)
+      return false;
+    return isfinite(c.level) && c.level >= 0 && c.level <= 30 &&
+           isfinite(c.temp) && c.temp >= 0 && c.temp <= 180 &&
+           isfinite(c.rpm) && c.rpm >= 0 && c.rpm <= 1000 &&
+           isfinite(c.phase) && c.phase >= 0 && c.phase < 36 &&
+           isfinite(c.stepTimer) && c.stepTimer >= 0 && c.stepTimer <= 65535 &&
+           isfinite(c.watchdogTimer) && c.watchdogTimer >= 0 && c.watchdogTimer <= 46 &&
+           isfinite(c.coolTimer) && c.coolTimer >= 0 && c.coolTimer <= kCoolDownHold &&
+           isfinite(c.stepLevel) && c.stepLevel >= 0 && c.stepLevel <= 30;
+  }
+
+  bool restoreCheckpoint(const Fm7SimCheckpoint &c) {
+    if (!validCheckpoint(c)) return false;
+    st = {};
+    st.state = c.state; st.alarm = c.alarm; st.program = c.program;
+    ci_ = c.cycle; si_ = c.step; cooldown_ = c.cooldown;
+    lastDir_ = c.lastDir; manualOut_ = 0;
+    level_ = c.level; temp_ = c.temp; rpm_ = c.rpm; phase_ = c.phase;
+    stepTimer_ = c.stepTimer; wdTimer_ = c.watchdogTimer;
+    coolTimer_ = c.coolTimer; stepLevel0_ = c.stepLevel;
+    st.cycle_idx = ci_ + 1; st.cycle_total = program().count;
+    st.cycle_lib = program().cycles[ci_];
+    if (!cooldown_) {
+      st.cycle_type = cycle().type;
+      st.step = si_ + 1; st.step_total = cycle().step_count;
+    }
+    update(0);
+    return true;
+  }
 
   void update(float dt) {
     const bool running = (st.state == S_RUN);
@@ -189,7 +248,7 @@ public:
     st.inputs = in;
 
     st.flags = FLG_BENCH_SIM
-             | ((running && cooldown_) ? FLG_COOLDOWN : 0)
+             | ((cooldown_ && (running || st.state == S_PAUSED || st.state == S_ALARM)) ? FLG_COOLDOWN : 0)
              | (doorLocked ? FLG_DOOR_LOCKED : 0);
 
     st.motor_dir = (rpm_ > 0.5f) ? (lastDir_ < 0 ? 2 : 1) : 0;
@@ -210,7 +269,7 @@ public:
     }
 
     float prog = 0;
-    if (running && cooldown_) prog = 1.0f;
+    if (cooldown_ && (running || st.state == S_PAUSED || st.state == S_ALARM)) prog = 1.0f;
     else if (st.state == S_RUN || st.state == S_PAUSED || st.state == S_ALARM) {
       float cycFrac = (si_ + stepFrac()) / maxF(1.0f, cycle().step_count);
       prog = (ci_ + cycFrac) / maxF(1.0f, program().count);
@@ -223,14 +282,14 @@ public:
     view.chem        = chem;
     view.motor_on    = rpm_ > 0.5f;
     view.motor_dir   = (rpm_ > 0.5f) ? lastDir_ : 0;
-    view.cooldown    = running && cooldown_;
+    view.cooldown    = cooldown_ && (running || st.state == S_PAUSED || st.state == S_ALARM);
     view.program_name = program().name;
     view.rpm_target  = motorTarget;
     view.rpm_actual  = rpm_;
     view.level_actual = level_;
     view.temp_actual  = temp_;
 
-    if (running && cooldown_) {
+    if (view.cooldown) {
       view.step_name  = "COOL DOWN";
       view.cycle_name = "SAFETY HOLD";
       view.step_total = 0;

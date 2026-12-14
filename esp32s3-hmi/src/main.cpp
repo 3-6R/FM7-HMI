@@ -11,9 +11,8 @@
 // (fill / drain / chemical), one end-of-step condition (level or time) and a
 // drum speed. Editing a cycle affects every program that uses it (EL6 rule).
 //
-// Runs standalone from the onboard simulator, and automatically switches to
-// the STM32H563 controller when T_STATUS frames arrive on the UART link
-// (GPIO17 TX / GPIO18 RX -- see common/fm7_link.h for the full wiring map).
+// Runs standalone from the onboard simulator. The STM32 link is retained
+// for future integration but is disabled while the UI is being developed.
 // ---------------------------------------------------------------------------
 #include <Arduino.h>
 #include <nvs_flash.h>
@@ -21,6 +20,8 @@
 #include "board_pins.h"
 #include "fm7_sim.h"
 #include "fm7_link_client.h"
+#include "fm7_program_tables.h"
+#include "fm7_bluetooth.h"
 #include "bc_logo.h"
 
 static LGFX gfx;
@@ -29,6 +30,7 @@ static bool useCanvas = true;
 
 static Fm7Sim sim;
 static Fm7LinkClient g_link;
+static constexpr bool kControllerLinkEnabled = false;
 static bool linkUp = false;
 static Fm7SimView linkView;      // view synthesized from remote status
 
@@ -98,9 +100,10 @@ static const Rect R_D_FINISH = {280, 384, 240, 64};
 static const Rect R_T_BACK  = {16, 76, 110, 54};
 
 // menu frame
-static const Rect R_M_PROG = {16, 160, 250, 200};
-static const Rect R_M_CYC  = {275, 160, 250, 200};
-static const Rect R_M_SET  = {534, 160, 250, 200};
+static const Rect R_M_PROG = {16, 150, 376, 112};
+static const Rect R_M_CYC  = {408, 150, 376, 112};
+static const Rect R_M_SET  = {16, 278, 376, 112};
+static const Rect R_M_BT   = {408, 278, 376, 112};
 
 // program setup frame
 static const Rect R_P_PREV = {140, 76, 56, 54};
@@ -128,7 +131,8 @@ static Rect rowPlus (const Rect &r) { return {r.x + r.w - 86,  r.y + 4, 80, r.h 
 // ------------------------------------------------------------------- frames
 enum Frame : int8_t {
   F_IDLE = 0, F_RUN = 1, F_DONE = 2,
-  F_MENU = 3, F_PROG = 4, F_SETTINGS = 5, F_CYCLE = 6, F_CYCLES = 7
+  F_MENU = 3, F_PROG = 4, F_SETTINGS = 5, F_CYCLE = 6, F_CYCLES = 7,
+  F_DIAGNOSTICS = 8, F_BLUETOOTH = 9
 };
 
 static int8_t curFrame = F_IDLE, prevFrame = F_IDLE;
@@ -153,17 +157,70 @@ enum : int {
   ID_KB_BASE = 63,
   ID_STEP_TAB_BASE = 103,
   ID_LIB_ROW_BASE = 112,
-  ID_LIB_UP = 120, ID_LIB_DN = 121,
-  ID_LIB_ADD = 122, ID_LIB_DEL = 123, ID_LIB_EDIT = 124,
   ID_LIB_TYPE_BASE = 140,
-  ID_COUNT = 145
+  ID_DIAGNOSTICS = 145, ID_DIAG_OUTPUT_BASE = 146,
+  ID_M_BT = 158, ID_BT_ROLE_BASE = 159, ID_BT_GROUP_BASE = 161,
+  ID_RECOVER = 163, ID_DISCARD = 164,
+  ID_LIB_UP = 165, ID_LIB_DN = 166,
+  ID_LIB_ADD = 167, ID_LIB_DEL = 168, ID_LIB_EDIT = 169,
+  ID_BT_PIN = 170, ID_BT_PEER_PREV = 171, ID_BT_PEER_NEXT = 172,
+  ID_BT_FORGET = 173, ID_COUNT = 174
 };
 static float btnLit[ID_COUNT] = {};
+static_assert(ID_LIB_ROW_BASE + FM7_MAX_CYCLE_LIBRARY <= ID_LIB_TYPE_BASE,
+              "Cycle rows overlap other touch IDs");
+static_assert(ID_LIB_UP > ID_DISCARD && ID_LIB_EDIT < ID_COUNT,
+              "Cycle controls overlap other touch IDs");
 
 // ----------------------------------------------------------------- settings
 static bool useFahrenheit = true;
 static bool keyBeep = false;            // placeholder, no buzzer fitted
 static int  brightnessPct = 100;
+// 0..5 are B0..B5; 6..10 are A1..A5.
+static uint8_t bluetoothMode = 0;
+static bool bluetoothStorageError = false;
+static bool bluetoothLoadError = false;
+static bool bluetoothReady = false;
+static int bluetoothPeerPage = 0;
+static bool bluetoothPinError = false;
+static bool programStorageError = false;
+static bool programLoadError = false;
+static bool legacyCyclesUnavailable = false;
+static Fm7ProgramTables programTablesBuffer;
+static Fm7ProgramSaveState programSave;
+struct StoredSimCheckpoint {
+  uint32_t version;
+  uint32_t tablesHash;
+  Fm7SimCheckpoint sim;
+  uint32_t checksum;
+};
+static StoredSimCheckpoint recoveryCheckpoint{};
+static Fm7SimCheckpoint lastCheckpoint{};
+static bool checkpointPresent = false;
+static bool recoveryPending = false;
+static bool recoveryValid = false;
+static bool checkpointStorageError = false;
+static uint32_t lastCheckpointMs = 0;
+static uint32_t lastCheckpointAttemptMs = 0;
+static const Rect R_RECOVER = {408, 338, 300, 70};
+static const Rect R_DISCARD = {92, 338, 300, 70};
+static const char *const kDiagnosticOutputs[] = {
+  "COLD FILL", "HOT FILL", "DRAIN", "DOOR LOCK",
+  "CHEM 1", "CHEM 2", "CHEM 3", "CHEM 4",
+  "MOTOR FWD", "MOTOR REV", "HEAT", "BUZZER"
+};
+static const char *const kDiagnosticInputs[] = {
+  "DOOR CLOSED", "DOOR LOCKED", "VIBRATION",
+  "E-STOP", "SERVICE KEY", "ROTATION"
+};
+
+static Rect diagnosticOutputRect(int i) {
+  return {16 + (i % 3) * 258, 164 + (i / 3) * 42, 252, 36};
+}
+
+static Rect diagnosticInputRect(int i) {
+  return {16 + (i % 3) * 258, 370 + (i / 3) * 42, 252, 36};
+}
 
 // ----------------------------------------------------- program editor state
 static uint8_t editProg = 0;            // 0-based program being edited
@@ -177,7 +234,7 @@ static int8_t  cycleEditorReturn = F_PROG;
 static uint8_t cycleLibType = CY_PREWASH;
 static bool    displayDirty = true;
 
-enum NameTarget : int8_t { NAME_NONE = -1, NAME_PROGRAM = 0, NAME_CYCLE = 1 };
+enum NameTarget : int8_t { NAME_NONE = -1, NAME_PROGRAM = 0, NAME_CYCLE = 1, NAME_BT_PIN = 2 };
 static NameTarget nameTarget = NAME_NONE;
 static char nameBuffer[16] = {};
 
@@ -262,15 +319,17 @@ static uint8_t nextCycleIndex(uint8_t current, int direction) {
 
 static void loadNames() {
   esp_err_t err = nvs_flash_init();
-  if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    nvs_flash_erase();
-    nvs_flash_init();
+  if (err != ESP_OK) {
+    Serial.printf("NVS initialization failed: %s\n", esp_err_to_name(err));
+    return;
   }
   nvs_handle_t nvs;
   if (nvs_open("fm7-hmi", NVS_READONLY, &nvs) != ESP_OK) return;
   uint8_t cycleCount = 8;
-  if (nvs_get_u8(nvs, "ccount", &cycleCount) == ESP_OK)
-    g_fm7CycleCount = cycleCount <= FM7_MAX_CYCLE_LIBRARY ? cycleCount : 8;
+  if (nvs_get_u8(nvs, "ccount", &cycleCount) == ESP_OK) {
+    legacyCyclesUnavailable = true;
+    Serial.println("Legacy cycle definitions were not stored; using default cycles");
+  }
   for (uint8_t i = 0; i < kFm7ProgramCount; i++) {
     char key[12];
     snprintf(key, sizeof(key), "pname%02u", i);
@@ -284,12 +343,217 @@ static void loadNames() {
   nvs_close(nvs);
 }
 
-static void saveCycleCount() {
+static void loadBluetoothMode() {
   nvs_handle_t nvs;
-  if (nvs_open("fm7-hmi", NVS_READWRITE, &nvs) == ESP_OK) {
-    nvs_set_u8(nvs, "ccount", g_fm7CycleCount);
-    nvs_commit(nvs);
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READONLY, &nvs);
+  if (err == ESP_ERR_NVS_NOT_FOUND) return;
+  if (err == ESP_OK) {
+    uint8_t stored = 0;
+    err = nvs_get_u8(nvs, "bt_mode", &stored);
     nvs_close(nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    if (err == ESP_OK && stored <= 10) {
+      bluetoothMode = stored;
+      return;
+    }
+    if (err == ESP_OK) err = ESP_ERR_INVALID_STATE;
+  }
+  bluetoothStorageError = bluetoothLoadError = true;
+  Serial.printf("Bluetooth settings load failed: %s\n", esp_err_to_name(err));
+}
+
+static void loadProgramTables() {
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READONLY, &nvs);
+  if (err == ESP_ERR_NVS_NOT_FOUND) return;
+  if (err == ESP_OK) {
+    size_t size = sizeof(programTablesBuffer);
+    err = nvs_get_blob(nvs, "tables-v1", &programTablesBuffer, &size);
+    nvs_close(nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    if (err == ESP_OK && size == sizeof(programTablesBuffer) &&
+        fm7ApplyProgramTables(programTablesBuffer)) {
+      legacyCyclesUnavailable = false;
+      return;
+    }
+    if (err == ESP_OK) err = ESP_ERR_INVALID_STATE;
+  }
+  programStorageError = programLoadError = true;
+  Serial.printf("Program tables load failed: %s\n", esp_err_to_name(err));
+}
+
+static uint32_t hashBytes(const void *data, size_t size) {
+  const uint8_t *bytes = static_cast<const uint8_t *>(data);
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < size; i++) hash = (hash ^ bytes[i]) * 16777619u;
+  return hash;
+}
+
+static uint32_t programTablesHash() {
+  fm7CaptureProgramTables(programTablesBuffer);
+  return hashBytes(&programTablesBuffer, sizeof(programTablesBuffer));
+}
+
+static void loadSimCheckpoint() {
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READONLY, &nvs);
+  if (err == ESP_ERR_NVS_NOT_FOUND) return;
+  if (err == ESP_OK) {
+    size_t size = sizeof(recoveryCheckpoint);
+    err = nvs_get_blob(nvs, "sim-wash-v1", &recoveryCheckpoint, &size);
+    nvs_close(nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    if (err == ESP_OK && size == sizeof(recoveryCheckpoint)) {
+      recoveryValid = !programStorageError && recoveryCheckpoint.version == 1 &&
+        recoveryCheckpoint.checksum == hashBytes(&recoveryCheckpoint, offsetof(StoredSimCheckpoint, checksum)) &&
+        recoveryCheckpoint.tablesHash == programTablesHash() &&
+        Fm7Controller::validCheckpoint(recoveryCheckpoint.sim);
+      if (!recoveryValid) err = ESP_ERR_INVALID_STATE;
+    } else if (err == ESP_OK) {
+      err = ESP_ERR_INVALID_SIZE;
+    }
+  }
+  checkpointPresent = recoveryPending = true;
+  if (err != ESP_OK) {
+    checkpointStorageError = true;
+    Serial.printf("Wash checkpoint load failed: %s\n", esp_err_to_name(err));
+  }
+}
+
+static bool eraseSimCheckpoint() {
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READWRITE, &nvs);
+  if (err == ESP_OK) {
+    err = nvs_erase_key(nvs, "sim-wash-v1");
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+  }
+  checkpointStorageError = err != ESP_OK;
+  if (checkpointStorageError) {
+    Serial.printf("Wash checkpoint discard failed: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  checkpointPresent = false;
+  return true;
+}
+
+static bool saveSimCheckpoint(uint32_t now) {
+  StoredSimCheckpoint record{};
+  record.version = 1;
+  record.tablesHash = programTablesHash();
+  record.sim = sim.checkpoint();
+  if (!Fm7Controller::validCheckpoint(record.sim)) {
+    checkpointStorageError = true;
+    Serial.println("Wash checkpoint is invalid and was not saved");
+    return false;
+  }
+  record.checksum = hashBytes(&record, offsetof(StoredSimCheckpoint, checksum));
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READWRITE, &nvs);
+  if (err == ESP_OK) {
+    err = nvs_set_blob(nvs, "sim-wash-v1", &record, sizeof(record));
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+  }
+  checkpointStorageError = err != ESP_OK;
+  if (checkpointStorageError) {
+    Serial.printf("Wash checkpoint save failed: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  lastCheckpoint = record.sim;
+  checkpointPresent = true;
+  lastCheckpointMs = now;
+  return true;
+}
+
+static void serviceSimCheckpoint(uint32_t now) {
+  if (kControllerLinkEnabled || recoveryPending) return;
+  const Fm7SimCheckpoint current = sim.checkpoint();
+  const bool active = current.state == S_RUN || current.state == S_PAUSED ||
+                      current.state == S_ALARM;
+  const bool changed = !checkpointPresent || current.state != lastCheckpoint.state ||
+    current.alarm != lastCheckpoint.alarm || current.program != lastCheckpoint.program ||
+    current.cycle != lastCheckpoint.cycle || current.step != lastCheckpoint.step ||
+    current.cooldown != lastCheckpoint.cooldown;
+  if (checkpointStorageError && now - lastCheckpointAttemptMs < 5000) return;
+  if (active && (changed || (current.state == S_RUN && now - lastCheckpointMs >= 30000))) {
+    lastCheckpointAttemptMs = now;
+    saveSimCheckpoint(now);
+  } else if (!active && (checkpointPresent || checkpointStorageError)) {
+    lastCheckpointAttemptMs = now;
+    eraseSimCheckpoint();
+  }
+}
+
+static bool storeProgramTables(const Fm7ProgramTables &tables) {
+  if (programLoadError) return false;
+  if (!fm7ValidProgramTables(tables)) {
+    programStorageError = true;
+    Serial.println("Program tables are invalid and were not saved");
+    return false;
+  }
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READWRITE, &nvs);
+  if (err == ESP_OK) {
+    err = nvs_set_blob(nvs, "tables-v1", &tables, sizeof(tables));
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+  }
+  programStorageError = err != ESP_OK;
+  if (programStorageError)
+    Serial.printf("Program tables save failed: %s\n", esp_err_to_name(err));
+  return !programStorageError;
+}
+
+static bool saveProgramTables() {
+  fm7CaptureProgramTables(programTablesBuffer);
+  if (!storeProgramTables(programTablesBuffer)) return false;
+  if (bluetoothReady) fm7BluetoothPublish(programTablesBuffer);
+  return true;
+}
+
+static void serviceBluetoothUpdate() {
+  if (!bluetoothReady || programLoadError || recoveryPending ||
+      ST().state != S_IDLE || programSave.pending()) return;
+  if (curFrame == F_PROG || curFrame == F_CYCLE || curFrame == F_CYCLES ||
+      menuTarget == F_PROG || menuTarget == F_CYCLE || menuTarget == F_CYCLES ||
+      nameTarget != NAME_NONE) return;
+  static Fm7ProgramTables update;
+  if (!fm7BluetoothTakeUpdate(update, bluetoothMode)) return;
+  if (!storeProgramTables(update)) {
+    fm7BluetoothUpdateResult(false);
+    return;
+  }
+  if (!fm7ApplyProgramTables(update)) {
+    programStorageError = true;
+    Serial.println("Saved Bluetooth program tables could not be applied");
+    fm7BluetoothUpdateResult(false);
+    return;
+  }
+  legacyCyclesUnavailable = false;
+  g_link.markDirty();
+  fm7BluetoothPublish(update);
+  fm7BluetoothUpdateResult(true);
+  displayDirty = true;
+}
+
+static void saveBluetoothMode(uint8_t mode) {
+  if (bluetoothLoadError || mode > 10 || mode == bluetoothMode) return;
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open("fm7-hmi", NVS_READWRITE, &nvs);
+  if (err == ESP_OK) {
+    err = nvs_set_u8(nvs, "bt_mode", mode);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+  }
+  bluetoothStorageError = err != ESP_OK;
+  if (bluetoothStorageError)
+    Serial.printf("Bluetooth settings save failed: %s\n", esp_err_to_name(err));
+  else {
+    bluetoothMode = mode;
+    bluetoothPeerPage = 0;
+    if (bluetoothReady) fm7BluetoothSetMode(mode);
   }
 }
 
@@ -298,14 +562,6 @@ static void saveName(NameTarget target) {
     Fm7ProgramDef &p = g_fm7Programs[editProg];
     strncpy(p.name, nameBuffer, sizeof(p.name) - 1);
     p.name[sizeof(p.name) - 1] = 0;
-    char key[12];
-    snprintf(key, sizeof(key), "pname%02u", editProg);
-    nvs_handle_t nvs;
-    if (nvs_open("fm7-hmi", NVS_READWRITE, &nvs) == ESP_OK) {
-      nvs_set_str(nvs, key, p.name);
-      nvs_commit(nvs);
-      nvs_close(nvs);
-    }
   }
   nameTarget = NAME_NONE;
 }
@@ -478,6 +734,12 @@ static void drawHeader(lgfx::LovyanGFX *d) {
   d->drawFastHLine(0, HDR_H - 1, SCR_W, COL_EDGE);
   d->drawBitmap(16, (HDR_H - BC_LOGO_H) / 2, bc_logo, BC_LOGO_W, BC_LOGO_H, COL_LOGO);
   label9(d, 148, HDR_H / 2 + 1, "FM7 WASHER-EXTRACTOR", COL_DIM);
+  if (programStorageError)
+    label9(d, 454, HDR_H / 2 + 1, "PROGRAM STORAGE ERROR", COL_BAD);
+  else if (checkpointStorageError)
+    label9(d, 454, HDR_H / 2 + 1, "WASH SAVE ERROR", COL_BAD);
+  else if (programSave.pending())
+    label9(d, 454, HDR_H / 2 + 1, "UNSAVED EDITS", COL_WARN);
 
   // Link chip: green when the STM32 controller is talking, otherwise the
   // onboard simulator badge (tap while running to inject a fault).
@@ -517,7 +779,7 @@ static void drawIdleFrame(lgfx::LovyanGFX *d, int ox) {
                 (R_I_PREV.x + R_I_NEXT.x + R_I_NEXT.w) / 2 + ox,
                 R_I_PREV.y + R_I_PREV.h / 2 + 1);
 
-  bool canStart = p.count > 0;
+  bool canStart = p.count > 0 && !programStorageError && !checkpointStorageError;
   drawButton(d, R_I_START, ox, "START", COL_START, ID_START, &fonts::FreeSansBold24pt7b, canStart);
 
   // live machine info strip
@@ -538,6 +800,31 @@ static void drawIdleFrame(lgfx::LovyanGFX *d, int ox) {
   }
 
   drawButton(d, R_I_MENU, ox, "MENU", COL_PANEL_HI, ID_MENU, &fonts::FreeSansBold18pt7b);
+}
+
+static void drawRecovery(lgfx::LovyanGFX *d) {
+  panel(d, Rect{48, 96, 704, 330}, 0, COL_PANEL, COL_EDGE);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(recoveryValid ? COL_TEXT : COL_BAD);
+  d->drawString(recoveryValid ? "INTERRUPTED SIMULATED WASH" : "WASH CHECKPOINT INVALID", 400, 139);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextColor(COL_DIM);
+  if (recoveryValid) {
+    const Fm7SimCheckpoint &c = recoveryCheckpoint.sim;
+    d->drawString(String("PROGRAM ") + c.program + "  -  " + g_fm7Programs[c.program - 1].name,
+                  400, 193);
+    d->drawString(c.state == S_ALARM ? "ALARM RESTORED; CLEAR ENDS WASH"
+                  : c.state == S_PAUSED ? "WASH WILL REMAIN PAUSED"
+                  : "CONTINUE FROM LAST SAVE", 400, 242);
+    d->drawString("PROGRESS MAY BE UP TO 30 SECONDS OLD", 400, 286);
+  } else {
+    d->drawString("CANNOT CONTINUE THE SAVED WASH", 400, 205);
+    d->drawString("DISCARD IT TO CONTINUE", 400, 251);
+  }
+  drawButton(d, R_DISCARD, 0, "DISCARD", COL_PANEL_HI, ID_DISCARD, &fonts::FreeSansBold18pt7b);
+  drawButton(d, R_RECOVER, 0, "CONTINUE", COL_START, ID_RECOVER, &fonts::FreeSansBold18pt7b,
+             recoveryValid);
 }
 
 // ---------------------------------------------------------------- run frame
@@ -628,7 +915,7 @@ static void drawRunFrame(lgfx::LovyanGFX *d, int ox) {
     drawButton(d, R_R_PAUSE, ox, "CLEAR", COL_BAD, ID_PAUSE, &fonts::FreeSansBold18pt7b);
   else
     drawButton(d, R_R_PAUSE, ox, paused ? "RESUME" : "PAUSE", COL_PANEL_HI, ID_PAUSE,
-               &fonts::FreeSansBold18pt7b);
+               &fonts::FreeSansBold18pt7b, !paused || !checkpointStorageError);
   drawButton(d, R_R_STOP, ox, "STOP", RGB565(120, 40, 40), ID_STOP, &fonts::FreeSansBold18pt7b);
   drawButton(d, R_R_ADV, ox, "ADVANCE", COL_PANEL_HI, ID_ADVANCE, &fonts::FreeSansBold18pt7b,
              !alarm && !v.cooldown);
@@ -688,6 +975,7 @@ static void drawMenuFrame(lgfx::LovyanGFX *d, int ox) {
   menuCard(d, R_M_PROG, ox, "PROGRAMS", "BUILD CYCLE SEQUENCES", ID_M_PROG);
   menuCard(d, R_M_CYC, ox, "CYCLES", "CREATE AND EDIT CYCLES", ID_M_CYC);
   menuCard(d, R_M_SET, ox, "SETTINGS", "DISPLAY OPTIONS", ID_M_SET);
+  menuCard(d, R_M_BT, ox, "BLUETOOTH", "ALPHA / BETA SETUP", ID_M_BT);
 
   label9(d, SCR_W / 2 + ox, 420, "FM7 HMI  " FW_VERSION "  -  SIMULATOR BUILD",
          COL_DIM, textdatum_t::middle_center);
@@ -835,7 +1123,8 @@ static void drawNameKeyboard(lgfx::LovyanGFX *d) {
   d->setFont(&fonts::FreeSansBold18pt7b);
   d->setTextDatum(textdatum_t::middle_left);
   d->setTextColor(COL_TEXT);
-  d->drawString(nameTarget == NAME_PROGRAM ? "RENAME PROGRAM" : "RENAME CYCLE",
+  d->drawString(nameTarget == NAME_PROGRAM ? "RENAME PROGRAM" :
+                nameTarget == NAME_BT_PIN ? "ENTER ALPHA PIN" : "RENAME CYCLE",
                 30, 92);
 
   d->fillRoundRect(30, 112, 740, 54, 10, COL_PANEL_HI);
@@ -850,20 +1139,27 @@ static void drawNameKeyboard(lgfx::LovyanGFX *d) {
     int col = i % 8;
     int row = i / 8;
     Rect r = {30 + col * 92, 174 + row * 48, 84, 42};
+    bool enabled = nameTarget != NAME_BT_PIN || (i >= 26 && i < 36);
     drawButton(d, r, 0, String(chars[i]).c_str(), COL_PANEL_HI, ID_KB_BASE + i,
-               &fonts::FreeSansBold12pt7b);
+               &fonts::FreeSansBold12pt7b, enabled);
   }
+  if (nameTarget == NAME_BT_PIN && bluetoothPinError)
+    label9(d, 760, 139, "ENTER SIX DIGITS", COL_BAD, textdatum_t::middle_right);
 
   drawButton(d, {30, 422, 180, 44}, 0, "BACKSPACE", COL_PANEL_HI, ID_NAME_BACKSPACE,
              &fonts::FreeSansBold12pt7b);
   drawButton(d, {310, 422, 180, 44}, 0, "CANCEL", RGB565(120, 40, 40), ID_NAME_CANCEL,
              &fonts::FreeSansBold12pt7b);
-  drawButton(d, {590, 422, 180, 44}, 0, "SAVE", COL_START, ID_NAME_SAVE,
+  drawButton(d, {590, 422, 180, 44}, 0, "DONE", COL_START, ID_NAME_SAVE,
              &fonts::FreeSansBold12pt7b);
 }
 
 // ---------------------------------------------------------- cycle library
 static Rect libRow(int column, int row) { return {16 + column * 154, 180 + row * 42, 146, 38}; }
+
+static int visibleCycleIndex(uint8_t type, int row) {
+  return fm7CycleIndexForTypeAt(type, row + (type == cycleLibType ? cycleLibScroll : 0));
+}
 
 static void drawCycleLibraryFrame(lgfx::LovyanGFX *d, int ox) {
   drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
@@ -887,10 +1183,10 @@ static void drawCycleLibraryFrame(lgfx::LovyanGFX *d, int ox) {
     d->fillRoundRect(cr.x + ox, 180, cr.w, 224, 8, COL_PANEL);
     d->drawRoundRect(cr.x + ox, 180, cr.w, 224, 8, typeSel ? COL_ACCENT : COL_EDGE);
 
-    uint8_t visible = 0;
-    for (uint8_t idx = 0; idx < g_fm7CycleCount && visible < 5; idx++) {
-      if (g_fm7Cycles[idx].type != types[col]) continue;
-      Rect rr = libRow(col, visible++);
+    for (int row = 0; row < 5; row++) {
+      int idx = visibleCycleIndex(types[col], row);
+      if (idx < 0) break;
+      Rect rr = libRow(col, row);
       bool sel = idx == cycleLibSel;
       d->fillRoundRect(rr.x + ox, rr.y, rr.w, rr.h, 6,
                        sel ? blend565(COL_PANEL_HI, COL_ACCENT, 0.25f) : COL_PANEL_HI);
@@ -911,6 +1207,14 @@ static void drawCycleLibraryFrame(lgfx::LovyanGFX *d, int ox) {
              &fonts::FreeSansBold12pt7b, hasSel);
   drawButton(d, {336, 414, 148, 56}, ox, "EDIT", COL_ACCENT, ID_LIB_EDIT,
              &fonts::FreeSansBold12pt7b, hasSel);
+  drawButton(d, {500, 414, 136, 56}, ox, "UP", COL_PANEL_HI, ID_LIB_UP,
+             &fonts::FreeSansBold12pt7b, cycleLibScroll > 0);
+  drawButton(d, {648, 414, 136, 56}, ox, "DOWN", COL_PANEL_HI, ID_LIB_DN,
+             &fonts::FreeSansBold12pt7b, cycleLibScroll + 5 < cycleTypeCount(cycleLibType));
+  if (legacyCyclesUnavailable) {
+    label9(d, 784 + ox, 122, "OLD CUSTOM CYCLES NOT SAVED - RECREATE THEM",
+           COL_WARN, textdatum_t::middle_right);
+  }
 }
 
 // ----------------------------------------------------------- settings frame
@@ -926,7 +1230,96 @@ static void drawSettingsFrame(lgfx::LovyanGFX *d, int ox) {
                useFahrenheit ? "FAHRENHEIT" : "CELSIUS", ID_SET_BASE + 2);
   drawParamRow(d, setRow(2), ox, "KEY BEEP", keyBeep ? "ON" : "OFF", ID_SET_BASE + 4);
 
-  label9(d, SCR_W / 2 + ox, 420, "FM7 HMI  " FW_VERSION, COL_DIM, textdatum_t::middle_center);
+  drawButton(d, Rect{16, 348, 768, 54}, ox, "DIAGNOSTICS",
+             COL_PANEL_HI, ID_DIAGNOSTICS, &fonts::FreeSansBold12pt7b);
+}
+
+static void drawDiagnosticsFrame(lgfx::LovyanGFX *d, int ox) {
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString("DIAGNOSTICS", SCR_W / 2 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
+  label9(d, 16 + ox, 148, "SIMULATED SIGNALS ONLY - CLEARED ON EXIT", COL_WARN);
+  for (int i = 0; i < 12; i++) {
+    bool on = sim.diagnosticOutputs() & (1u << i);
+    drawButton(d, diagnosticOutputRect(i), ox, kDiagnosticOutputs[i],
+               on ? COL_GOOD : COL_PANEL_HI, ID_DIAG_OUTPUT_BASE + i,
+               &fonts::FreeSansBold9pt7b);
+  }
+  label9(d, 16 + ox, 350, "SIMULATOR INPUT STATUS", COL_DIM);
+  for (int i = 0; i < 6; i++)
+    drawChip(d, diagnosticInputRect(i), ox, kDiagnosticInputs[i],
+             (sim.st.inputs & (1u << i)) != 0, COL_GOOD);
+}
+
+static void drawBluetoothFrame(lgfx::LovyanGFX *d, int ox) {
+  drawButton(d, R_T_BACK, ox, "BACK", COL_PANEL_HI, ID_BACK, &fonts::FreeSansBold12pt7b);
+  d->setFont(&fonts::FreeSansBold18pt7b);
+  d->setTextDatum(textdatum_t::middle_center);
+  d->setTextColor(COL_TEXT);
+  d->drawString("BLUETOOTH", SCR_W / 2 + ox, R_T_BACK.y + R_T_BACK.h / 2 + 1);
+
+  bool alpha = bluetoothMode >= 6;
+  uint8_t group = alpha ? bluetoothMode - 5 : bluetoothMode;
+  drawParamRow(d, setRow(0), ox, "ROLE",
+               bluetoothLoadError ? "UNKNOWN" : (alpha ? "ALPHA" : "BETA"), ID_BT_ROLE_BASE);
+  drawParamRow(d, setRow(1), ox, "NUMBER",
+               bluetoothLoadError ? String("--") : String(group), ID_BT_GROUP_BASE);
+
+  Fm7BluetoothStatus bt{};
+  if (bluetoothReady) fm7BluetoothGetStatus(bt);
+  const char *identifier = bluetoothReady && !bluetoothLoadError ? bt.identifier : "UNAVAILABLE";
+  panel(d, Rect{16, 280, 768, 58}, ox, COL_PANEL, COL_EDGE);
+  label9(d, 32 + ox, 309, "MACHINE ID", COL_DIM);
+  d->setFont(&fonts::FreeSansBold12pt7b);
+  d->setTextDatum(textdatum_t::middle_right);
+  d->setTextColor(COL_TEXT);
+  d->drawString(identifier, 760 + ox, 309);
+
+  const char *message = "BLUETOOTH UNAVAILABLE";
+  if (bluetoothReady && !bluetoothLoadError) {
+    switch (bt.state) {
+      case Fm7BluetoothState::Disabled: message = "BETA 0 - SYNC DISABLED"; break;
+      case Fm7BluetoothState::Starting: message = "STARTING"; break;
+      case Fm7BluetoothState::Advertising: message = "ALPHA READY"; break;
+      case Fm7BluetoothState::Searching: message = "SEARCHING FOR ALPHA"; break;
+      case Fm7BluetoothState::NeedPin: message = "ALPHA FOUND - ENTER PIN"; break;
+      case Fm7BluetoothState::Connecting: message = "CONNECTING"; break;
+      case Fm7BluetoothState::Synced: message = "PROGRAMS SYNCED"; break;
+      case Fm7BluetoothState::UpdatePending: message = "UPDATE WAITING FOR IDLE"; break;
+      case Fm7BluetoothState::Conflict: message = "MULTIPLE ALPHAS - CHECK NUMBER"; break;
+      case Fm7BluetoothState::Error: message = "BLUETOOTH ERROR"; break;
+    }
+  }
+  label9(d, SCR_W / 2 + ox, 350, message,
+         bt.state == Fm7BluetoothState::Error || bt.state == Fm7BluetoothState::Conflict
+           ? COL_BAD : COL_DIM, textdatum_t::middle_center);
+  if (alpha && bluetoothReady) {
+    char pin[32];
+    snprintf(pin, sizeof(pin), "ALPHA PIN: %06lu", static_cast<unsigned long>(bt.alphaPin));
+    label9(d, SCR_W / 2 + ox, 375, pin, COL_ACCENT, textdatum_t::middle_center);
+    label9(d, 24 + ox, 403, "LINKED BETAS:", COL_DIM);
+    int start = bluetoothPeerPage * 3;
+    for (int i = 0; i < 3 && start + i < bt.betaCount; ++i)
+      label9(d, 205 + i * 190 + ox, 403, bt.betas[start + i], COL_TEXT);
+    drawButton(d, {16, 422, 148, 42}, ox, "PREV", COL_PANEL_HI,
+               ID_BT_PEER_PREV, &fonts::FreeSansBold9pt7b, bluetoothPeerPage > 0);
+    drawButton(d, {176, 422, 148, 42}, ox, "NEXT", COL_PANEL_HI,
+               ID_BT_PEER_NEXT, &fonts::FreeSansBold9pt7b,
+               (bluetoothPeerPage + 1) * 3 < bt.betaCount);
+  } else if (bluetoothReady) {
+    if (bt.alpha[0]) label9(d, SCR_W / 2 + ox, 375, bt.alpha, COL_TEXT,
+                            textdatum_t::middle_center);
+    drawButton(d, {120, 405, 240, 56}, ox, "ENTER PIN", COL_ACCENT, ID_BT_PIN,
+               &fonts::FreeSansBold12pt7b, bt.state == Fm7BluetoothState::NeedPin);
+    drawButton(d, {440, 405, 240, 56}, ox, "CHANGE ALPHA", COL_PANEL_HI, ID_BT_FORGET,
+               &fonts::FreeSansBold12pt7b, bluetoothMode > 0 && bluetoothMode <= 5);
+  }
+  if (bluetoothStorageError)
+    label9(d, SCR_W / 2 + ox, 455,
+           bluetoothLoadError ? "STORAGE ERROR - SETTINGS LOCKED" : "SAVE FAILED - TRY AGAIN",
+           COL_BAD, textdatum_t::middle_center);
 }
 
 // -------------------------------------------------------------- compositing
@@ -940,6 +1333,8 @@ static void drawFrame(lgfx::LovyanGFX *d, int8_t f, int ox) {
     case F_SETTINGS: drawSettingsFrame(d, ox); break;
     case F_CYCLE:    drawCycleFrame(d, ox); break;
     case F_CYCLES:   drawCycleLibraryFrame(d, ox); break;
+    case F_DIAGNOSTICS: drawDiagnosticsFrame(d, ox); break;
+    case F_BLUETOOTH: drawBluetoothFrame(d, ox); break;
   }
 }
 
@@ -952,8 +1347,17 @@ static int8_t frameForState() {
 }
 
 static void drawScreen(float dt) {
+  static bool libraryFrameReady = false;
+  static bool libraryFeedbackPending = false;
+  static bool shownProgramStorageError = false;
+  static bool shownCheckpointStorageError = false;
+  static bool shownProgramSavePending = false;
+
   // machine activity closes menus
-  if (ST().state != S_IDLE) menuTarget = -1;
+  if (ST().state != S_IDLE) {
+    menuTarget = -1;
+    sim.clearDiagnosticOutputs();
+  }
 
   int8_t want = frameForState();
   if (want != curFrame && trans >= 1.0f) {
@@ -973,10 +1377,29 @@ static void drawScreen(float dt) {
   smProgress.to(ST().progress_pct / 100.0f, dt, 4.0f);
   for (float &l : btnLit) { l -= dt * 4.0f; if (l < 0) l = 0; }
 
+  bool librarySettled = curFrame == F_CYCLES && want == F_CYCLES &&
+                        trans >= 1.0f && !recoveryPending && nameTarget == NAME_NONE;
+  bool headerChanged = shownProgramStorageError != programStorageError ||
+                       shownCheckpointStorageError != checkpointStorageError ||
+                       shownProgramSavePending != programSave.pending();
+  bool libraryFeedback = btnLit[ID_BACK] > 0;
+  for (int id = ID_LIB_UP; id <= ID_LIB_EDIT; id++)
+    libraryFeedback = libraryFeedback || btnLit[id] > 0;
+  bool partialLibrary = librarySettled && libraryFrameReady;
+  if (partialLibrary && !displayDirty && !headerChanged &&
+      !(libraryFeedbackPending && !libraryFeedback)) return;
+
+  if (librarySettled)
+    libraryFeedbackPending = libraryFeedback;
+  else
+    libraryFeedbackPending = false;
+
   lgfx::LovyanGFX *d = D();
   d->fillRect(0, HDR_H, SCR_W, SCR_H - HDR_H, COL_BG);
 
-  if (trans < 1.0f) {
+  if (recoveryPending) {
+    drawRecovery(d);
+  } else if (trans < 1.0f) {
     float e = easeSmooth(trans);
     drawFrame(d, prevFrame, (int)(transDir * e * SCR_W));
     drawFrame(d, curFrame, (int)(transDir * (e - 1.0f) * SCR_W));
@@ -986,7 +1409,21 @@ static void drawScreen(float dt) {
 
   drawHeader(d);
   if (nameTarget != NAME_NONE) drawNameKeyboard(d);
-  if (useCanvas) canvas.pushSprite(0, 0);
+  if (useCanvas && partialLibrary) {
+    gfx.setClipRect(16, 140, 768, 330);
+    canvas.pushSprite(0, 0);
+    if (headerChanged) {
+      gfx.setClipRect(0, 0, SCR_W, HDR_H);
+      canvas.pushSprite(0, 0);
+    }
+    gfx.clearClipRect();
+  } else if (useCanvas) {
+    canvas.pushSprite(0, 0);
+  }
+  libraryFrameReady = librarySettled;
+  shownProgramStorageError = programStorageError;
+  shownCheckpointStorageError = checkpointStorageError;
+  shownProgramSavePending = programSave.pending();
   displayDirty = false;
 }
 
@@ -1035,6 +1472,11 @@ static void clampProgView(const Fm7ProgramDef &p) {
 
 // -------------------------------------------------------------- interaction
 static int hitTest(int x, int y) {
+  if (recoveryPending) {
+    if (R_DISCARD.contains(x, y)) return ID_DISCARD;
+    if (recoveryValid && R_RECOVER.contains(x, y)) return ID_RECOVER;
+    return -1;
+  }
   if (nameTarget != NAME_NONE) {
     if (Rect{30, 422, 180, 44}.contains(x, y)) return ID_NAME_BACKSPACE;
     if (Rect{310, 422, 180, 44}.contains(x, y)) return ID_NAME_CANCEL;
@@ -1068,6 +1510,7 @@ static int hitTest(int x, int y) {
       if (R_M_PROG.contains(x, y)) return ID_M_PROG;
       if (R_M_CYC.contains(x, y)) return ID_M_CYC;
       if (R_M_SET.contains(x, y)) return ID_M_SET;
+      if (R_M_BT.contains(x, y)) return ID_M_BT;
       break;
     case F_PROG: {
       if (R_T_BACK.contains(x, y)) return ID_BACK;
@@ -1108,21 +1551,22 @@ static int hitTest(int x, int y) {
       for (int col = 0; col < 5; col++) {
         Rect cr = {16 + col * 154, 140, 146, 34};
         if (cr.contains(x, y)) return ID_LIB_TYPE_BASE + col;
-        uint8_t visible = 0;
-        for (uint8_t idx = 0; idx < g_fm7CycleCount; idx++) {
-          if (g_fm7Cycles[idx].type != types[col] || visible >= 5) continue;
-          if (libRow(col, visible).contains(x, y))
-            return ID_LIB_ROW_BASE + idx;
-          visible++;
+        for (int row = 0; row < 5; row++) {
+          int idx = visibleCycleIndex(types[col], row);
+          if (idx < 0) break;
+          if (libRow(col, row).contains(x, y)) return ID_LIB_ROW_BASE + idx;
         }
       }
       if (Rect{16, 414, 148, 56}.contains(x, y)) return ID_LIB_ADD;
       if (Rect{176, 414, 148, 56}.contains(x, y)) return ID_LIB_DEL;
       if (Rect{336, 414, 148, 56}.contains(x, y)) return ID_LIB_EDIT;
+      if (Rect{500, 414, 136, 56}.contains(x, y)) return ID_LIB_UP;
+      if (Rect{648, 414, 136, 56}.contains(x, y)) return ID_LIB_DN;
       break;
     }
     case F_SETTINGS: {
       if (R_T_BACK.contains(x, y)) return ID_BACK;
+      if (Rect{16, 348, 768, 54}.contains(x, y)) return ID_DIAGNOSTICS;
       for (int i = 0; i < 3; i++) {
         Rect r = setRow(i);
         if (rowMinus(r).contains(x, y)) return ID_SET_BASE + i * 2;
@@ -1130,6 +1574,31 @@ static int hitTest(int x, int y) {
       }
       break;
     }
+    case F_DIAGNOSTICS:
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      for (int i = 0; i < 12; i++)
+        if (diagnosticOutputRect(i).contains(x, y)) return ID_DIAG_OUTPUT_BASE + i;
+      break;
+    case F_BLUETOOTH:
+      if (R_T_BACK.contains(x, y)) return ID_BACK;
+      if (Rect{120, 405, 240, 56}.contains(x, y) && bluetoothMode > 0 &&
+          bluetoothMode <= 5 && bluetoothReady) {
+        Fm7BluetoothStatus bt{};
+        fm7BluetoothGetStatus(bt);
+        if (bt.state == Fm7BluetoothState::NeedPin) return ID_BT_PIN;
+      }
+      if (Rect{440, 405, 240, 56}.contains(x, y) && bluetoothMode > 0 &&
+          bluetoothMode <= 5 && bluetoothReady) return ID_BT_FORGET;
+      if (bluetoothMode >= 6) {
+        if (Rect{16, 422, 148, 42}.contains(x, y)) return ID_BT_PEER_PREV;
+        if (Rect{176, 422, 148, 42}.contains(x, y)) return ID_BT_PEER_NEXT;
+      }
+      for (int i = 0; i < 2; i++) {
+        Rect r = setRow(i);
+        if (rowMinus(r).contains(x, y)) return ID_BT_ROLE_BASE + i * 2;
+        if (rowPlus(r).contains(x, y)) return ID_BT_ROLE_BASE + i * 2 + 1;
+      }
+      break;
   }
   return -1;
 }
@@ -1156,6 +1625,17 @@ static void activate(int id) {
       nameTarget = NAME_NONE;
       break;
     case ID_NAME_SAVE:
+      if (nameTarget == NAME_BT_PIN) {
+        if (strlen(nameBuffer) != 6 || !bluetoothReady ||
+            !fm7BluetoothSubmitPin(static_cast<uint32_t>(strtoul(nameBuffer, nullptr, 10)))) {
+          bluetoothPinError = true;
+          break;
+        }
+        nameTarget = NAME_NONE;
+        bluetoothPinError = false;
+        break;
+      }
+      if (nameTarget == NAME_PROGRAM) programSave.markDirty();
       saveName(nameTarget);
       break;
     case ID_P_RENAME:
@@ -1163,10 +1643,29 @@ static void activate(int id) {
       break;
 
     // ---- machine control
-    case ID_START:   machineCmd(C_START); break;
+    case ID_RECOVER:
+      if (recoveryValid && sim.restoreCheckpoint(recoveryCheckpoint.sim)) {
+        recoveryPending = false;
+        lastCheckpoint = recoveryCheckpoint.sim;
+        lastCheckpointMs = millis();
+        checkpointStorageError = false;
+      } else {
+        recoveryValid = false;
+        checkpointStorageError = true;
+        Serial.println("Wash checkpoint could not be restored");
+      }
+      break;
+    case ID_DISCARD:
+      if (eraseSimCheckpoint()) recoveryPending = false;
+      break;
+    case ID_START:
+      if (!programStorageError && !checkpointStorageError) machineCmd(C_START);
+      break;
     case ID_PAUSE:
       if (ST().state == S_ALARM) machineCmd(C_CLEAR_ALARM);
-      else if (ST().state == S_PAUSED) machineCmd(C_START);
+      else if (ST().state == S_PAUSED) {
+        if (!checkpointStorageError) machineCmd(C_START);
+      }
       else machineCmd(C_PAUSE);
       break;
     case ID_STOP:    machineCmd(C_STOP); break;
@@ -1200,13 +1699,39 @@ static void activate(int id) {
     case ID_M_CYC:
       cycleLibSel = 0;
       cycleLibScroll = 0;
+      if (g_fm7CycleCount) cycleLibType = g_fm7Cycles[0].type;
       menuTarget = F_CYCLES;
       break;
     case ID_M_SET:  menuTarget = F_SETTINGS; break;
+    case ID_M_BT:   menuTarget = F_BLUETOOTH; break;
+    case ID_DIAGNOSTICS: menuTarget = F_DIAGNOSTICS; break;
+    case ID_BT_PIN:
+      nameTarget = NAME_BT_PIN;
+      nameBuffer[0] = 0;
+      bluetoothPinError = false;
+      break;
+    case ID_BT_FORGET:
+      if (bluetoothReady) fm7BluetoothForgetAlpha();
+      break;
+    case ID_BT_PEER_PREV:
+      if (bluetoothPeerPage > 0) --bluetoothPeerPage;
+      break;
+    case ID_BT_PEER_NEXT:
+      if (bluetoothReady) {
+        Fm7BluetoothStatus bt{};
+        fm7BluetoothGetStatus(bt);
+        if ((bluetoothPeerPage + 1) * 3 < bt.betaCount) ++bluetoothPeerPage;
+      }
+      break;
     case ID_BACK:
-      if (curFrame == F_CYCLE) menuTarget = cycleEditorReturn;
-      else if (curFrame == F_CYCLES) menuTarget = F_MENU;
-      else if (curFrame == F_PROG || curFrame == F_SETTINGS) menuTarget = F_MENU;
+      if (curFrame == F_DIAGNOSTICS) {
+        sim.clearDiagnosticOutputs();
+        menuTarget = F_SETTINGS;
+      } else if (curFrame == F_CYCLE) menuTarget = cycleEditorReturn;
+      else if (curFrame == F_CYCLES || curFrame == F_PROG) {
+        if (programSave.saveIfNeeded(saveProgramTables)) menuTarget = F_MENU;
+      } else if (curFrame == F_SETTINGS || curFrame == F_BLUETOOTH)
+        menuTarget = F_MENU;
       else menuTarget = -1;
       break;
 
@@ -1267,7 +1792,7 @@ static void activate(int id) {
       if (cycleLibScroll > 0) cycleLibScroll--;
       break;
     case ID_LIB_DN:
-      if (cycleLibScroll < g_fm7CycleCount - 5) cycleLibScroll++;
+      if (cycleLibScroll + 5 < cycleTypeCount(cycleLibType)) cycleLibScroll++;
       break;
     case ID_LIB_ADD: {
       if (g_fm7CycleCount < FM7_MAX_CYCLE_LIBRARY) {
@@ -1279,8 +1804,9 @@ static void activate(int id) {
         for (uint8_t s = 1; s < FM7_MAX_STEPS; s++)
           c.steps[s] = {0, 0, 0, END_TIME, 0, 0, 0};
         cycleLibSel = idx;
+        int count = cycleTypeCount(cycleLibType);
+        cycleLibScroll = count > 5 ? count - 5 : 0;
         refreshCycleNames();
-        saveCycleCount();
       }
       break;
     }
@@ -1303,8 +1829,9 @@ static void activate(int id) {
           pd.count = out;
         }
         if (cycleLibSel >= g_fm7CycleCount) cycleLibSel = g_fm7CycleCount ? g_fm7CycleCount - 1 : 0;
+        int count = cycleTypeCount(cycleLibType);
+        if (cycleLibScroll > count - 5) cycleLibScroll = count > 5 ? count - 5 : 0;
         refreshCycleNames();
-        saveCycleCount();
       }
       break;
     }
@@ -1342,21 +1869,43 @@ static void activate(int id) {
     }
 
     default:
-      if (id >= ID_LIB_ROW_BASE && id < ID_LIB_ROW_BASE + FM7_MAX_CYCLE_LIBRARY) {
+      if (id == ID_BT_ROLE_BASE || id == ID_BT_ROLE_BASE + 1) {
+        uint8_t group = bluetoothMode >= 6 ? bluetoothMode - 5 : bluetoothMode;
+        uint8_t mode = bluetoothMode >= 6 ? group : 5 + (group ? group : 1);
+        saveBluetoothMode(mode);
+      } else if (id == ID_BT_GROUP_BASE || id == ID_BT_GROUP_BASE + 1) {
+        bool alpha = bluetoothMode >= 6;
+        int group = alpha ? bluetoothMode - 5 : bluetoothMode;
+        group += id == ID_BT_GROUP_BASE ? -1 : 1;
+        if (group >= (alpha ? 1 : 0) && group <= 5)
+          saveBluetoothMode((uint8_t)(alpha ? group + 5 : group));
+      } else if (id >= ID_DIAG_OUTPUT_BASE && id < ID_DIAG_OUTPUT_BASE + 12) {
+        sim.toggleDiagnosticOutput((uint8_t)(id - ID_DIAG_OUTPUT_BASE));
+      } else if (id >= ID_LIB_ROW_BASE && id < ID_LIB_ROW_BASE + FM7_MAX_CYCLE_LIBRARY) {
         int idx = id - ID_LIB_ROW_BASE;
-        if (idx < g_fm7CycleCount) cycleLibSel = idx;
+        if (idx < g_fm7CycleCount) {
+          cycleLibSel = idx;
+          if (cycleLibType != g_fm7Cycles[idx].type) {
+            cycleLibType = g_fm7Cycles[idx].type;
+            cycleLibScroll = 0;
+          }
+        }
       } else if (id >= ID_LIB_TYPE_BASE && id < ID_LIB_TYPE_BASE + 5) {
         static const uint8_t types[] = {CY_PREWASH, CY_WASH, CY_RINSE, CY_SPIN, CY_UNROLL};
         cycleLibType = types[id - ID_LIB_TYPE_BASE];
+        cycleLibScroll = 0;
         cycleLibSel = 0;
         for (uint8_t i = 0; i < g_fm7CycleCount; i++)
           if (g_fm7Cycles[i].type == cycleLibType) { cycleLibSel = i; break; }
       } else if (id >= ID_KB_BASE && id < ID_KB_BASE + 40) {
         static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-. ";
         size_t n = strlen(nameBuffer);
-        if (n < sizeof(nameBuffer) - 1) {
-          nameBuffer[n] = chars[id - ID_KB_BASE];
+        int index = id - ID_KB_BASE;
+        bool validPinChar = nameTarget != NAME_BT_PIN || (index >= 26 && index < 36 && n < 6);
+        if (validPinChar && n < sizeof(nameBuffer) - 1) {
+          nameBuffer[n] = chars[index];
           nameBuffer[n + 1] = 0;
+          bluetoothPinError = false;
         }
       } else if (id >= ID_STEP_TAB_BASE && id < ID_STEP_TAB_BASE + FM7_MAX_STEPS) {
         int tab = id - ID_STEP_TAB_BASE;
@@ -1381,6 +1930,7 @@ static void activate(int id) {
       id == ID_STEP_ADD || id == ID_STEP_DEL ||
       (id >= ID_SP_BASE && id < ID_SP_BASE + 12)) {
     g_link.markDirty();
+    programSave.markDirty();
   }
 }
 
@@ -1432,9 +1982,15 @@ void setup() {
   }
 
   sim.begin();
-  g_link.begin();
+  if (kControllerLinkEnabled) g_link.begin();
   loadNames();
-  Serial.println("FM7 HMI " FW_VERSION " (EL6 programs + STM32 link)");
+  loadProgramTables();
+  loadBluetoothMode();
+  if (!kControllerLinkEnabled) loadSimCheckpoint();
+  fm7CaptureProgramTables(programTablesBuffer);
+  if (!bluetoothLoadError)
+    bluetoothReady = fm7BluetoothBegin(bluetoothMode, programTablesBuffer, !programLoadError);
+  Serial.println("FM7 HMI " FW_VERSION " (standalone simulator)");
 }
 
 void loop() {
@@ -1444,12 +2000,17 @@ void loop() {
   lastMs = now;
   if (dt > 0.1f) dt = 0.1f;
 
-  g_link.poll();
-  linkUp = g_link.up();
-  if (linkUp) buildLinkView();
+  if (kControllerLinkEnabled) {
+    g_link.poll();
+    linkUp = g_link.up();
+    if (linkUp) buildLinkView();
+  }
 
   sim.update(dt);          // onboard sim stays warm as the fallback source
+  serviceSimCheckpoint(now);
+  serviceBluetoothUpdate();
   pollTouch();
+  serviceSimCheckpoint(millis());
   drawScreen(dt);
 
   uint32_t elapsed = millis() - now;
