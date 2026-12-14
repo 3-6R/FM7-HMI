@@ -15,7 +15,7 @@
 // ================== STM32H563ZI CONTROLLER I/O MAP (FM7-style) =============
 // Digital outputs (relay / SSR drivers, active HIGH):
 //   PE2  O_FILL_COLD   cold water fill valve          (Zio D31)
-//   PE4  O_FILL_HOT    hot water fill valve, reserved (Zio D57)
+//   PE4  O_FILL_HOT    hot water fill valve           (Zio D57)
 //   PE5  O_DRAIN       drain valve                    (Zio D58)
 //   PE6  O_DOOR_LOCK   door lock solenoid             (Zio D38)
 //   PF0  O_CHEM1       chemical supply signal 1       (Zio D68)
@@ -61,7 +61,7 @@
 //   T_CMD         HMI -> controller: {command, argument}
 //   T_ACK         controller -> HMI: {command, result} (0 = ok)
 //   T_CYCLE_META  HMI -> controller: {cycle_idx, cycle_type, step_count}
-//   T_CYCLE_STEP  HMI -> controller: {cycle_idx, step_idx, Fm7StepDef (9 B)}
+//   T_CYCLE_STEP  HMI -> controller: {cycle_idx, step_idx, Fm7StepDef (15 B)}
 //   T_PROG_DEF    HMI -> controller: {prog_idx, count, cycle_idx[12]}
 // The HMI owns the program tables and re-syncs them whenever the link comes
 // up or the operator edits a program; the controller applies them when idle.

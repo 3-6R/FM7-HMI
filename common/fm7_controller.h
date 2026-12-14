@@ -98,7 +98,7 @@ public:
     c.cycle = ci_; c.step = si_; c.cooldown = cooldown_;
     c.lastDir = lastDir_;
     c.level = level_; c.temp = temp_; c.rpm = rpm_;
-    c.phase = fmodf(phase_, 36.0f); c.stepTimer = maxF(stepTimer_, 0);
+    c.phase = phase_; c.stepTimer = maxF(stepTimer_, 0);
     c.watchdogTimer = wdTimer_;
     c.coolTimer = constrainF(coolTimer_, 0, kCoolDownHold); c.stepLevel = stepLevel0_;
     return c;
@@ -118,8 +118,8 @@ public:
       return false;
     return isfinite(c.level) && c.level >= 0 && c.level <= 30 &&
            isfinite(c.temp) && c.temp >= 0 && c.temp <= 180 &&
-           isfinite(c.rpm) && c.rpm >= 0 && c.rpm <= 1000 &&
-           isfinite(c.phase) && c.phase >= 0 && c.phase < 36 &&
+           isfinite(c.rpm) && c.rpm >= 0 && c.rpm <= FM7_MAX_SPIN_RPM &&
+           isfinite(c.phase) && c.phase >= 0 && c.phase <= 262140 &&
            isfinite(c.stepTimer) && c.stepTimer >= 0 && c.stepTimer <= 65535 &&
            isfinite(c.watchdogTimer) && c.watchdogTimer >= 0 && c.watchdogTimer <= 46 &&
            isfinite(c.coolTimer) && c.coolTimer >= 0 && c.coolTimer <= kCoolDownHold &&
@@ -149,10 +149,12 @@ public:
     const bool running = (st.state == S_RUN);
 
     // ---- resolve active step outputs
-    bool  fill = false, drain = false;
+    uint8_t fill = 0;
+    bool drain = false;
     uint8_t chem = 0;
     float rpmTarget = 0;
     bool  reversing = false;
+    const Fm7StepDef *motorStep = nullptr;
 
     if (running && cooldown_) {
       drain = true;                                   // keep drain open on hold
@@ -161,12 +163,14 @@ public:
       fill  = s.fill;
       drain = s.drain;
       chem  = s.chem;
-      if (s.rpm > 0 && s.rpm <= 60) { reversing = true; rpmTarget = s.rpm; }
-      else rpmTarget = s.rpm;
+      rpmTarget = s.rpm;
+      reversing = s.rpm > 0 && (cycle().type != CY_SPIN || s.rpm <= 60);
+      motorStep = &s;
     } else if (st.state == S_IDLE || st.state == S_DONE) {
       drain = (level_ > 0.05f);                       // machine rests drained
       if (st.state == S_IDLE) {                       // service output tests
-        fill  = manualOut_ & (O_FILL_COLD | O_FILL_HOT);
+        if (manualOut_ & O_FILL_COLD) fill |= FILL_COLD;
+        if (manualOut_ & O_FILL_HOT) fill |= FILL_HOT;
         drain = drain || (manualOut_ & O_DRAIN);
         for (uint8_t c = 0; c < 4; c++)
           if (manualOut_ & (O_CHEM1 << c)) chem = c + 1;
@@ -176,14 +180,24 @@ public:
     // ---- reversing wash pattern (fwd / pause / rev, EL6 motor mode style)
     float motorTarget = 0;
     int dir = 0;
-    if (reversing) {
-      phase_ += dt;
-      const float RUN_S = 14.0f, PAUSE_S = 4.0f;
-      float cyc = fmodf(phase_, 2 * (RUN_S + PAUSE_S));
-      if (cyc < RUN_S)                       { motorTarget = rpmTarget; dir = +1; }
-      else if (cyc < RUN_S + PAUSE_S)        { motorTarget = 0; }
-      else if (cyc < 2 * RUN_S + PAUSE_S)    { motorTarget = rpmTarget; dir = -1; }
-      else                                   { motorTarget = 0; }
+    if (reversing && motorStep) {
+      const float forward = motorStep->forward_secs;
+      const float reverse = motorStep->reverse_secs;
+      const float stop = motorStep->stop_secs;
+      const float forwardPart = forward > 0 ? forward + stop : 0;
+      const float reversePart = reverse > 0 ? reverse + stop : 0;
+      const float period = forwardPart + reversePart;
+      if (period > 0) {
+        phase_ = fmodf(phase_ + dt, period);
+        if (forward > 0 && phase_ < forward) {
+          motorTarget = rpmTarget; dir = +1;
+        } else if (reverse > 0 && phase_ >= forwardPart &&
+                   phase_ < forwardPart + reverse) {
+          motorTarget = rpmTarget; dir = -1;
+        }
+      } else {
+        phase_ = 0;
+      }
     } else if (rpmTarget > 0) {
       motorTarget = rpmTarget; dir = +1;
     }
@@ -233,13 +247,14 @@ public:
 
     // ---- publish status
     uint16_t out = 0;
-    if (fill)  out |= O_FILL_COLD;
+    if (fill & FILL_COLD) out |= O_FILL_COLD;
+    if (fill & FILL_HOT) out |= O_FILL_HOT;
     if (drain) out |= O_DRAIN;
     if (chem >= 1 && chem <= 4) out |= (uint16_t)(O_CHEM1 << (chem - 1));
     if (doorLocked) out |= O_DOOR_LOCK;
     if (motorTarget > 0 && dir > 0) out |= O_MOTOR_FWD;
     if (motorTarget > 0 && dir < 0) out |= O_MOTOR_REV;
-    if (st.state == S_IDLE) out |= (manualOut_ & (O_HEAT | O_BUZZER | O_FILL_HOT));
+    if (st.state == S_IDLE) out |= (manualOut_ & (O_HEAT | O_BUZZER));
     st.outputs = out;
 
     uint16_t in = I_DOOR_CLOSED;                      // bench default
@@ -262,7 +277,8 @@ public:
     if (st.state == S_RUN || st.state == S_PAUSED || st.state == S_ALARM) {
       st.step_secs_left = cooldown_ ? (uint16_t)ceilf(maxF(coolTimer_, 0.0f))
                                     : (uint16_t)stepSecsLeftNow();
-      st.total_secs_left = cooldown_ ? st.step_secs_left : (uint16_t)totalSecsLeft();
+      const int total = cooldown_ ? st.step_secs_left : totalSecsLeft();
+      st.total_secs_left = static_cast<uint16_t>(total > UINT16_MAX ? UINT16_MAX : total);
     } else {
       st.step_secs_left = 0;
       st.total_secs_left = 0;
@@ -277,7 +293,7 @@ public:
     st.progress_pct = (uint8_t)(constrainF(prog, 0, 1) * 100.0f + 0.5f);
 
     // ---- view extras (HMI rendering convenience)
-    view.fill_valve  = fill;
+    view.fill_valve  = fill != 0;
     view.drain_valve = drain;
     view.chem        = chem;
     view.motor_on    = rpm_ > 0.5f;

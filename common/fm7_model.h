@@ -7,26 +7,40 @@
 //   PROGRAMS = an ordered list of cycles
 //   CYCLES   = typed (Prewash / Wash / Rinse / Spin / Unroll) lists of steps,
 //              shared by every program that references them (EL6 rule)
-//   STEPS    = outputs (fill / drain / chemical) + ONE end-of-step condition
-//              (LEVEL or TIME) + drum speed
+//   STEPS    = outputs + ONE end-of-step condition (LEVEL or TIME) + motor timing
 // ---------------------------------------------------------------------------
 #pragma once
 #include <stdint.h>
 #include "fm7_link.h"
 
 enum Fm7EndType : uint8_t { END_TIME = 0, END_LEVEL = 1 };
+enum Fm7Fill : uint8_t { FILL_COLD = 1, FILL_HOT = 2 };
+constexpr uint16_t FM7_MAX_STEP_SECS = 900;
+constexpr uint16_t FM7_MAX_SPIN_RPM = 1250;
+constexpr uint16_t FM7_MAX_AGITATION_RPM = 100;
+constexpr uint16_t FM7_MIN_STOP_SECS = 4;
 
 // Sent raw over the link (T_CYCLE_STEP) -- keep packed and fixed-size.
 struct __attribute__((packed)) Fm7StepDef {
-  uint8_t  fill;      // cold water valve
+  uint8_t  fill;      // Fm7Fill flags
   uint8_t  drain;     // drain valve
   uint8_t  chem;      // chemical signal 0 = none, 1..4
   uint8_t  end_type;  // Fm7EndType
   uint8_t  level_cm;  // END_LEVEL target (cm)
   uint16_t secs;      // END_TIME duration (s)
-  uint16_t rpm;       // drum speed: 0 still, <=60 reversing, >60 forward
+  uint16_t rpm;
+  uint16_t forward_secs;
+  uint16_t reverse_secs;
+  uint16_t stop_secs;
+
+  constexpr Fm7StepDef(uint8_t fill_ = 0, uint8_t drain_ = 0, uint8_t chem_ = 0,
+                       uint8_t end_type_ = 0, uint8_t level_cm_ = 0, uint16_t secs_ = 0,
+                       uint16_t rpm_ = 0, uint16_t forward_ = 14, uint16_t reverse_ = 14,
+                       uint16_t stop_ = 4)
+      : fill(fill_), drain(drain_), chem(chem_), end_type(end_type_), level_cm(level_cm_),
+        secs(secs_), rpm(rpm_), forward_secs(forward_), reverse_secs(reverse_), stop_secs(stop_) {}
 };
-static_assert(sizeof(Fm7StepDef) == 9, "Unexpected step layout");
+static_assert(sizeof(Fm7StepDef) == 15, "Unexpected step layout");
 
 constexpr uint8_t FM7_MAX_STEPS  = 8;   // steps per cycle
 constexpr uint8_t FM7_MAX_CYCLES = 12;  // cycles per program
@@ -46,54 +60,66 @@ struct Fm7ProgramDef {
 };
 
 // ------------------------------------------------------------- cycle library
-// "SPIN 9" is the reserved drain-only cycle, as in EL6.
 static Fm7CycleDef g_fm7Cycles[FM7_MAX_CYCLE_LIBRARY] = {
-  // 0                                  fill dr ch  end        cm  s  rpm
-  {"PREWASH 1",  CY_PREWASH, 3, {{1,0,0, END_LEVEL, 12,  0, 45},
-                                 {0,0,1, END_TIME,   0,  8, 45},
-                                 {0,0,0, END_TIME,   0, 20, 45}}},
-  // 1
-  {"WASH 1",     CY_WASH,    3, {{1,0,0, END_LEVEL, 14,  0, 45},
-                                 {0,0,2, END_TIME,   0,  8, 45},
-                                 {0,0,0, END_TIME,   0, 40, 45}}},
-  // 2
-  {"WASH 2 HVY", CY_WASH,    4, {{1,0,0, END_LEVEL, 14,  0, 45},
-                                 {0,0,2, END_TIME,   0, 10, 45},
-                                 {0,0,3, END_TIME,   0, 10, 45},
-                                 {0,0,0, END_TIME,   0, 60, 45}}},
-  // 3
-  {"RINSE 1",    CY_RINSE,   2, {{1,0,0, END_LEVEL, 16,  0, 45},
-                                 {0,0,0, END_TIME,   0, 20, 45}}},
-  // 4
-  {"RINSE 2 SOFT", CY_RINSE, 3, {{1,0,0, END_LEVEL, 16,  0, 45},
-                                 {0,0,4, END_TIME,   0,  8, 45},
-                                 {0,0,0, END_TIME,   0, 20, 45}}},
-  // 5 -- reserved drain cycle (EL6 "Spin 9"): drain, no extract
-  {"SPIN 9 DRAIN", CY_SPIN,  2, {{0,1,0, END_LEVEL,  0,  0, 40},
-                                 {0,1,0, END_TIME,   0,  6, 40}}},
-  // 6
-  {"SPIN 2 EXTR", CY_SPIN,   3, {{0,1,0, END_LEVEL,  0,  0, 80},
-                                 {0,1,0, END_TIME,   0, 25, 800},
-                                 {0,1,0, END_TIME,   0, 10, 0}}},
-  // 7
-  {"UNROLL 1",   CY_UNROLL,  1, {{0,0,0, END_TIME,   0, 15, 45}}},
+  {"RINSE 1", CY_RINSE, 3, {{1,0,0,END_LEVEL,16, 0,45,14,14,4},
+                             {0,0,4,END_TIME,  0, 8,45,14,14,4},
+                             {0,0,0,END_TIME,  0,20,45,14,14,4}}},
+  {"UNROLL 1", CY_UNROLL, 1, {{0,0,0,END_TIME,0,15,45,14,14,4}}},
+  {"PREWASH 1", CY_PREWASH, 4, {{1,0,0,END_LEVEL,30, 10,40,16,16,4},
+                                 {0,0,1,END_TIME, 30, 60,40,16,16,4},
+                                 {1,0,0,END_LEVEL,30, 60,40,16,16,4},
+                                 {0,0,0,END_TIME, 30,240,40,16,16,4}}},
+  {"WASH 1", CY_WASH, 4, {{1,0,0,END_LEVEL,30, 10,40,16,16,4},
+                           {0,0,1,END_TIME, 30, 60,40,16,16,4},
+                           {1,0,0,END_LEVEL,30, 60,40,16,16,4},
+                           {0,0,0,END_TIME, 30,240,40,16,16,4}}},
+  {"WASH 2", CY_WASH, 4, {{3,0,0,END_LEVEL,30, 10,40,16,16,4},
+                           {0,0,1,END_TIME, 30, 60,40,16,16,4},
+                           {3,0,0,END_LEVEL,30, 60,40,16,16,4},
+                           {0,0,0,END_TIME, 30,240,40,16,16,4}}},
+  {"RINSE 2", CY_RINSE, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"SPIN 1", CY_SPIN, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"SPIN 2", CY_SPIN, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"PREWASH 2", CY_PREWASH, 4, {{3,0,0,END_LEVEL,30, 10,40,16,16,4},
+                                 {0,0,1,END_TIME, 30, 60,40,16,16,4},
+                                 {3,0,0,END_LEVEL,30, 60,40,16,16,4},
+                                 {0,0,0,END_TIME, 30,240,40,16,16,4}}},
+  {"PREWASH 3", CY_PREWASH, 4, {{2,0,0,END_LEVEL,30, 10,40,16,16,4},
+                                 {0,0,1,END_TIME, 30, 60,40,16,16,4},
+                                 {2,0,0,END_LEVEL,30, 60,40,16,16,4},
+                                 {0,0,0,END_TIME, 30,240,40,16,16,4}}},
+  {"PREWASH 4", CY_PREWASH, 4, {{1,0,0,END_LEVEL,30, 10,35,4,4,16},
+                                 {0,0,1,END_TIME, 30, 30,35,4,4,16},
+                                 {1,0,0,END_LEVEL,30, 30,35,4,4,16},
+                                 {0,0,0,END_TIME, 30,240,35,4,4,16}}},
+  {"WASH 3", CY_WASH, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"WASH 4", CY_WASH, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"RINSE 3", CY_RINSE, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"RINSE 4", CY_RINSE, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"SPIN 3", CY_SPIN, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"PREWASH 5", CY_PREWASH, 4, {{3,0,0,END_LEVEL,30, 10,35,4,4,16},
+                                 {0,0,1,END_TIME, 30, 60,35,4,4,16},
+                                 {3,0,0,END_LEVEL,30, 60,35,4,4,16},
+                                 {0,0,0,END_TIME, 30,240,35,4,4,16}}},
+  {"WASH 5", CY_WASH, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
+  {"RINSE 5", CY_RINSE, 1, {{0,0,0,END_TIME,0,10,0,14,14,4}}},
 };
 constexpr uint8_t kFm7CycleCount = FM7_MAX_CYCLE_LIBRARY;
-static uint8_t g_fm7CycleCount = 8;
+static uint8_t g_fm7CycleCount = 19;
 
 // ----------------------------------------------------------------- programs
 static Fm7ProgramDef g_fm7Programs[] = {
-  {"NORMAL",       7, {1,5,3,5,3,6,7}},
-  {"HEAVY SOIL",   9, {0,5,2,5,3,5,3,6,7}},
-  {"DELICATE",     7, {1,5,3,5,4,6,7}},
-  {"BULKY ITEMS",  7, {0,5,1,5,3,6,7}},
-  {"QUICK WASH",   5, {1,5,3,6,7}},
-  {"RINSE + SPIN", 5, {3,5,3,6,7}},
-  {"EXTRACT ONLY", 2, {6,7}},
-  {"SANITIZE",    11, {0,5,2,5,3,5,3,5,3,6,7}},
-  {"PROGRAM 09",    0, {}},
-  {"PROGRAM 10",    0, {}},
-  {"PROGRAM 11",    0, {}},
+  {"PROGRAM 01",    6, {2,3,6,0,15,1}},
+  {"PROGRAM 02",    6, {8,4,6,5,15,1}},
+  {"PROGRAM 03",    6, {9,11,6,13,15,1}},
+  {"PROGRAM 04",    6, {10,12,6,14,15,1}},
+  {"PROGRAM 05",    6, {16,17,6,18,15,1}},
+  {"PROGRAM 06",    6, {2,4,6,5,15,1}},
+  {"PROGRAM 07",    6, {8,11,6,13,15,1}},
+  {"PROGRAM 08",    6, {9,12,6,14,15,1}},
+  {"PROGRAM 09",    5, {3,6,0,15,1}},
+  {"PROGRAM 10",    5, {4,6,5,15,1}},
+  {"PROGRAM 11",    5, {11,6,13,15,1}},
   {"PROGRAM 12",    0, {}},
   {"PROGRAM 13",    0, {}},
   {"PROGRAM 14",    0, {}},

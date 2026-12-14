@@ -11,6 +11,7 @@ constexpr char kServiceUuid[] = "f7310001-6f7a-4be6-b612-6f7c66540001";
 constexpr char kRequestUuid[] = "f7310002-6f7a-4be6-b612-6f7c66540001";
 constexpr char kDataUuid[] = "f7310003-6f7a-4be6-b612-6f7c66540001";
 constexpr uint32_t kCheckIntervalMs = 30000;
+constexpr uint32_t kRetryIntervalMs = 5000;
 constexpr size_t kMaxPeers = 15;
 
 struct Peer {
@@ -52,20 +53,6 @@ bool samePeer(const Peer &peer, uint8_t group, const NimBLEAddress &address) {
          memcmp(peer.address, address.getNative(), sizeof(peer.address)) == 0;
 }
 
-void formatPeer(char *out, size_t size, char role, uint8_t group, const uint8_t *address,
-                uint8_t type) {
-  uint8_t copy[6];
-  memcpy(copy, address, sizeof(copy));
-  const std::string text = NimBLEAddress(copy, type).toString();
-  char suffix[7] = {};
-  size_t n = 0;
-  for (size_t i = 0; i < text.size(); ++i)
-    if (text[i] != ':' && n < 6) {
-      if (text.size() - i <= 8) suffix[n++] = text[i];
-    }
-  snprintf(out, size, "%c%u-%s", role, static_cast<unsigned>(group), suffix);
-}
-
 void refreshPeersLocked() {
   status.betaCount = 0;
   for (size_t i = 0; i < kMaxPeers; ++i) status.betas[i][0] = '\0';
@@ -75,8 +62,8 @@ void refreshPeersLocked() {
     if (knownPeers[i].group != group) continue;
     if (status.betaCount < kMaxPeers) {
       const Peer &peer = knownPeers[i];
-      formatPeer(status.betas[status.betaCount], sizeof(status.betas[0]), 'b',
-                 group, peer.address, peer.type);
+      fm7BluetoothFormatPeer(status.betas[status.betaCount], sizeof(status.betas[0]), 'b',
+                             group, peer.address);
     }
     ++status.betaCount;
   }
@@ -389,19 +376,19 @@ bool transfer(NimBLEClient *client, uint32_t expected, uint8_t mode,
   return true;
 }
 
-void checkAlpha(uint8_t mode, uint32_t expected) {
+bool checkAlpha(uint8_t mode, uint32_t expected) {
   Peer bound{};
   bool foundBound = false;
   if (!loadBoundPeer(mode, bound, foundBound)) {
     setState(expected, Fm7BluetoothState::Error);
-    return;
+    return false;
   }
   setState(expected, Fm7BluetoothState::Searching);
   NimBLEScan *scan = NimBLEDevice::getScan();
   scan->setActiveScan(true);
   scan->clearResults();
   NimBLEScanResults results = scan->start(3, false);
-  if (!current(expected, mode)) return;
+  if (!current(expected, mode)) return false;
   int selected = -1;
   unsigned matches = 0;
   char prefix[4];
@@ -414,12 +401,12 @@ void checkAlpha(uint8_t mode, uint32_t expected) {
     selected = i;
     ++matches;
   }
-  if (matches == 0) return;
-  if (matches > 1) { setState(expected, Fm7BluetoothState::Conflict); return; }
+  if (matches == 0) return false;
+  if (matches > 1) { setState(expected, Fm7BluetoothState::Conflict); return false; }
   NimBLEAdvertisedDevice device = results.getDevice(selected);
   NimBLEAddress address = device.getAddress();
   lock();
-  if (generation != expected || status.mode != mode) { unlock(); return; }
+  if (generation != expected || status.mode != mode) { unlock(); return false; }
   snprintf(status.alpha, sizeof(status.alpha), "%s", device.getName().c_str());
   if (!foundBound) {
     status.state = Fm7BluetoothState::NeedPin;
@@ -433,14 +420,14 @@ void checkAlpha(uint8_t mode, uint32_t expected) {
     if (ready) break;
     vTaskDelay(pdMS_TO_TICKS(100));
   }
-  if (!current(expected, mode)) return;
+  if (!current(expected, mode)) return false;
   if (!foundBound && NimBLEDevice::isBonded(address) && !NimBLEDevice::deleteBond(address)) {
     setState(expected, Fm7BluetoothState::Error);
-    return;
+    return false;
   }
   setState(expected, Fm7BluetoothState::Connecting);
   NimBLEClient *client = NimBLEDevice::createClient(address);
-  if (!client) { setState(expected, Fm7BluetoothState::Error); return; }
+  if (!client) { setState(expected, Fm7BluetoothState::Error); return false; }
   client->setClientCallbacks(&clientCallbacks, false);
   client->setConnectTimeout(5);
   bool ok = client->connect(address) && transfer(client, expected, mode, address, !foundBound);
@@ -451,8 +438,9 @@ void checkAlpha(uint8_t mode, uint32_t expected) {
   }
   if (!ok) {
     Serial.println("Bluetooth pairing or synchronization failed");
-    setState(expected, Fm7BluetoothState::Error);
+    setState(expected, foundBound ? Fm7BluetoothState::Retrying : Fm7BluetoothState::Error);
   }
+  return ok;
 }
 
 void task(void *) {
@@ -511,6 +499,8 @@ void task(void *) {
   const bool peersLoaded = loadKnownPeers();
   uint32_t activeGeneration = UINT32_MAX;
   uint32_t lastCheck = 0;
+  uint32_t checkInterval = kCheckIntervalMs;
+  uint32_t retryInterval = kRetryIntervalMs;
   bool radioReady = false;
   for (;;) {
     lock();
@@ -538,14 +528,23 @@ void task(void *) {
                                                : mode == 0 ? Fm7BluetoothState::Disabled
                                                            : Fm7BluetoothState::Searching);
       lastCheck = millis() - kCheckIntervalMs;
+      checkInterval = kCheckIntervalMs;
+      retryInterval = kRetryIntervalMs;
     }
     Peer peer{};
     while (xQueueReceive(peerQueue, &peer, 0) == pdTRUE) {
       if (!saveKnownPeer(peer)) setState(activeGeneration, Fm7BluetoothState::Error);
     }
-    if (radioReady && mode > 0 && mode <= 5 && millis() - lastCheck >= kCheckIntervalMs) {
+    if (radioReady && mode > 0 && mode <= 5 && millis() - lastCheck >= checkInterval) {
       lastCheck = millis();
-      checkAlpha(mode, version);
+      if (checkAlpha(mode, version)) {
+        checkInterval = kCheckIntervalMs;
+        retryInterval = kRetryIntervalMs;
+      } else {
+        checkInterval = retryInterval;
+        retryInterval = retryInterval < kCheckIntervalMs / 2
+                          ? retryInterval * 2 : kCheckIntervalMs;
+      }
     }
     vTaskDelay(pdMS_TO_TICKS(100));
   }
@@ -565,7 +564,7 @@ bool fm7BluetoothBegin(uint8_t mode, const Fm7ProgramTables &tables, bool tables
   published = tables;
   publishedValid = tablesAvailable && fm7ValidProgramTables(published);
   publishedHash = fm7SyncHash(&published, sizeof(published));
-  if (xTaskCreatePinnedToCore(task, "fm7-ble", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+  if (xTaskCreatePinnedToCore(task, "fm7-ble", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("Bluetooth task creation failed");
     status.state = Fm7BluetoothState::Error;
     return false;

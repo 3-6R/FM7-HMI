@@ -1,11 +1,19 @@
 #pragma once
 
 #include "fm7_program_tables.h"
+#include <stdio.h>
 
 enum class Fm7BluetoothState : uint8_t {
   Disabled, Starting, Advertising, Searching, NeedPin, Connecting,
-  Synced, UpdatePending, Conflict, Error
+  Synced, UpdatePending, Conflict, Retrying, Error
 };
+
+static inline void fm7BluetoothFormatPeer(char *out, size_t size, char role, uint8_t group,
+                                          const uint8_t *nativeAddress) {
+  snprintf(out, size, "%c%u-%02x%02x%02x", role, static_cast<unsigned>(group),
+           static_cast<unsigned>(nativeAddress[2]), static_cast<unsigned>(nativeAddress[1]),
+           static_cast<unsigned>(nativeAddress[0]));
+}
 
 struct Fm7BluetoothStatus {
   Fm7BluetoothState state;

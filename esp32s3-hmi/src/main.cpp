@@ -121,6 +121,7 @@ static Rect cycRow(int i) { return {248, 170 + i * 40, 536, 36}; }
 static Rect cycStepRow(int i) { return {24, 178 + i * 28, 204, 24}; }
 static const Rect R_C_SADD = {16, 430, 180, 44};
 static const Rect R_C_SDEL = {204, 430, 180, 44};
+static const Rect R_C_PARAM_PAGE = {400, 430, 200, 44};
 
 // settings frame
 static Rect setRow(int i) { return {16, 150 + i * 62, 768, 54}; }
@@ -164,7 +165,7 @@ enum : int {
   ID_LIB_UP = 165, ID_LIB_DN = 166,
   ID_LIB_ADD = 167, ID_LIB_DEL = 168, ID_LIB_EDIT = 169,
   ID_BT_PIN = 170, ID_BT_PEER_PREV = 171, ID_BT_PEER_NEXT = 172,
-  ID_BT_FORGET = 173, ID_COUNT = 174
+  ID_BT_FORGET = 173, ID_STEP_PARAM_PAGE = 174, ID_COUNT = 175
 };
 static float btnLit[ID_COUNT] = {};
 static_assert(ID_LIB_ROW_BASE + FM7_MAX_CYCLE_LIBRARY <= ID_LIB_TYPE_BASE,
@@ -186,6 +187,8 @@ static bool bluetoothPinError = false;
 static bool programStorageError = false;
 static bool programLoadError = false;
 static bool legacyCyclesUnavailable = false;
+static bool legacyTablesLoaded = false;
+static uint32_t legacyTablesHash = 0;
 static Fm7ProgramTables programTablesBuffer;
 static Fm7ProgramSaveState programSave;
 struct StoredSimCheckpoint {
@@ -228,6 +231,7 @@ static int     progSel = 0;             // selected row in its cycle list
 static int     progScroll = 0;
 static uint8_t editCycleIdx = 0;        // library cycle open in step editor
 static int     editStep = 0;
+static uint8_t cycleParamPage = 0;
 static int     cycleLibSel = 0;
 static int     cycleLibScroll = 0;
 static int8_t  cycleEditorReturn = F_PROG;
@@ -362,13 +366,33 @@ static void loadBluetoothMode() {
   Serial.printf("Bluetooth settings load failed: %s\n", esp_err_to_name(err));
 }
 
+static uint32_t hashBytes(const void *data, size_t size);
+
 static void loadProgramTables() {
   nvs_handle_t nvs;
   esp_err_t err = nvs_open("fm7-hmi", NVS_READONLY, &nvs);
   if (err == ESP_ERR_NVS_NOT_FOUND) return;
   if (err == ESP_OK) {
     size_t size = sizeof(programTablesBuffer);
-    err = nvs_get_blob(nvs, "tables-v1", &programTablesBuffer, &size);
+    err = nvs_get_blob(nvs, "tables-v2", &programTablesBuffer, &size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+      static Fm7LegacyProgramTables legacy;
+      size = sizeof(legacy);
+      err = nvs_get_blob(nvs, "tables-v1", &legacy, &size);
+      if (err == ESP_ERR_NVS_NOT_FOUND) {
+        fm7CaptureLegacyProgramTables(legacy);
+        legacyTablesHash = hashBytes(&legacy, sizeof(legacy));
+        legacyTablesLoaded = true;
+      }
+      if (err == ESP_OK && size == sizeof(legacy) &&
+          fm7ConvertLegacyProgramTables(legacy, programTablesBuffer)) {
+        legacyTablesHash = hashBytes(&legacy, sizeof(legacy));
+        legacyTablesLoaded = true;
+        size = sizeof(programTablesBuffer);
+      } else if (err == ESP_OK) {
+        err = ESP_ERR_INVALID_STATE;
+      }
+    }
     nvs_close(nvs);
     if (err == ESP_ERR_NVS_NOT_FOUND) return;
     if (err == ESP_OK && size == sizeof(programTablesBuffer) &&
@@ -406,7 +430,8 @@ static void loadSimCheckpoint() {
     if (err == ESP_OK && size == sizeof(recoveryCheckpoint)) {
       recoveryValid = !programStorageError && recoveryCheckpoint.version == 1 &&
         recoveryCheckpoint.checksum == hashBytes(&recoveryCheckpoint, offsetof(StoredSimCheckpoint, checksum)) &&
-        recoveryCheckpoint.tablesHash == programTablesHash() &&
+        (recoveryCheckpoint.tablesHash == programTablesHash() ||
+         (legacyTablesLoaded && recoveryCheckpoint.tablesHash == legacyTablesHash)) &&
         Fm7Controller::validCheckpoint(recoveryCheckpoint.sim);
       if (!recoveryValid) err = ESP_ERR_INVALID_STATE;
     } else if (err == ESP_OK) {
@@ -496,13 +521,15 @@ static bool storeProgramTables(const Fm7ProgramTables &tables) {
   nvs_handle_t nvs;
   esp_err_t err = nvs_open("fm7-hmi", NVS_READWRITE, &nvs);
   if (err == ESP_OK) {
-    err = nvs_set_blob(nvs, "tables-v1", &tables, sizeof(tables));
+    err = nvs_set_blob(nvs, "tables-v2", &tables, sizeof(tables));
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
   }
   programStorageError = err != ESP_OK;
   if (programStorageError)
     Serial.printf("Program tables save failed: %s\n", esp_err_to_name(err));
+  else
+    legacyTablesLoaded = false;
   return !programStorageError;
 }
 
@@ -1094,25 +1121,33 @@ static void drawCycleFrame(lgfx::LovyanGFX *d, int ox) {
 
   String endVal = (s.end_type == END_TIME) ? String(s.secs) + " s"
                                            : String(s.level_cm) + " cm";
-  String rpmVal = s.rpm == 0 ? "0  (STILL)"
-                : s.rpm <= 60 ? String(s.rpm) + "  (REVERSING)"
-                              : String(s.rpm) + "  (FORWARD)";
-
-  drawParamRow(d, cycRow(0), ox, "FILL VALVE", s.fill ? "ON" : "OFF", ID_SP_BASE + 0);
-  drawParamRow(d, cycRow(1), ox, "DRAIN", s.drain ? "OPEN" : "CLOSED", ID_SP_BASE + 2);
-  drawParamRow(d, cycRow(2), ox, "CHEMICAL SIGNAL", kChemNames[s.chem], ID_SP_BASE + 4);
-  drawParamRow(d, cycRow(3), ox, "END OF STEP",
-               s.end_type == END_TIME ? "TIME" : "LEVEL", ID_SP_BASE + 6);
-  drawParamRow(d, cycRow(4), ox,
-               s.end_type == END_TIME ? "STEP TIME" : "TARGET LEVEL", endVal, ID_SP_BASE + 8);
-  drawParamRow(d, cycRow(5), ox, "DRUM SPEED (RPM)", rpmVal, ID_SP_BASE + 10);
+  if (cycleParamPage == 0) {
+    drawParamRow(d, cycRow(0), ox, "COLD FILL", (s.fill & FILL_COLD) ? "ON" : "OFF", ID_SP_BASE);
+    drawParamRow(d, cycRow(1), ox, "HOT FILL", (s.fill & FILL_HOT) ? "ON" : "OFF", ID_SP_BASE + 2);
+    drawParamRow(d, cycRow(2), ox, "DRAIN", s.drain ? "OPEN" : "CLOSED", ID_SP_BASE + 4);
+    drawParamRow(d, cycRow(3), ox, "CHEMICAL SIGNAL", kChemNames[s.chem], ID_SP_BASE + 6);
+    drawParamRow(d, cycRow(4), ox, "END OF STEP",
+                 s.end_type == END_TIME ? "TIME" : "LEVEL", ID_SP_BASE + 8);
+    drawParamRow(d, cycRow(5), ox,
+                 s.end_type == END_TIME ? "STEP TIME" : "TARGET LEVEL", endVal, ID_SP_BASE + 10);
+  } else {
+    drawParamRow(d, cycRow(0), ox, "DRUM SPEED (RPM)", String(s.rpm), ID_SP_BASE);
+    drawParamRow(d, cycRow(1), ox, "FORWARD TIME",
+                 s.forward_secs == UINT16_MAX ? "CONTINUOUS" : String(s.forward_secs) + " s", ID_SP_BASE + 2);
+    drawParamRow(d, cycRow(2), ox, "REVERSE TIME", String(s.reverse_secs) + " s", ID_SP_BASE + 4);
+    drawParamRow(d, cycRow(3), ox, "STOP TIME", String(s.stop_secs) + " s", ID_SP_BASE + 6);
+    if (c.type == CY_SPIN && s.rpm > 60)
+      label9(d, 516 + ox, 360, "SPIN RUNS FORWARD", COL_DIM, textdatum_t::middle_center);
+  }
 
   drawButton(d, R_C_SADD, ox, "ADD STEP", COL_START, ID_STEP_ADD,
              &fonts::FreeSansBold9pt7b, c.step_count < FM7_MAX_STEPS);
   drawButton(d, R_C_SDEL, ox, "DEL STEP", RGB565(120, 40, 40), ID_STEP_DEL,
              &fonts::FreeSansBold9pt7b, c.step_count > 1);
+  drawButton(d, R_C_PARAM_PAGE, ox, cycleParamPage ? "STEP SETTINGS" : "MOTOR SETTINGS",
+             COL_PANEL_HI, ID_STEP_PARAM_PAGE, &fonts::FreeSansBold9pt7b);
   label9(d, 784 + ox, R_C_SADD.y + R_C_SADD.h / 2 + 1,
-         "SHARED CYCLE - EDITS AFFECT ALL PROGRAMS", COL_DIM, textdatum_t::middle_right);
+         "SHARED CYCLE", COL_DIM, textdatum_t::middle_right);
 }
 
 // ------------------------------------------------------------ name keyboard
@@ -1289,6 +1324,7 @@ static void drawBluetoothFrame(lgfx::LovyanGFX *d, int ox) {
       case Fm7BluetoothState::Synced: message = "PROGRAMS SYNCED"; break;
       case Fm7BluetoothState::UpdatePending: message = "UPDATE WAITING FOR IDLE"; break;
       case Fm7BluetoothState::Conflict: message = "MULTIPLE ALPHAS - CHECK NUMBER"; break;
+      case Fm7BluetoothState::Retrying: message = "SYNC FAILED - RETRYING"; break;
       case Fm7BluetoothState::Error: message = "BLUETOOTH ERROR"; break;
     }
   }
@@ -1428,22 +1464,51 @@ static void drawScreen(float dt) {
 }
 
 // ------------------------------------------------------------------- editing
-static void editStepParam(int row, int dir) {
+static int adjustStepValue(int current, int delta, int minimum, int maximum) {
+  if (current > maximum && delta > 0) return current;
+  int value = current + delta;
+  if (value < minimum) return minimum;
+  if (current <= maximum && value > maximum) return maximum;
+  return value;
+}
+
+static void editStepParam(int row, int dir, int multiplier) {
   Fm7CycleDef &c = g_fm7Cycles[editCycleIdx % kFm7CycleCount];
   Fm7StepDef &s = c.steps[editStep];
+  if (cycleParamPage == 1) {
+    const int delta = dir * multiplier;
+    switch (row) {
+      case 0:
+        s.rpm = adjustStepValue(s.rpm, delta, 0,
+                               c.type == CY_SPIN ? FM7_MAX_SPIN_RPM : FM7_MAX_AGITATION_RPM);
+        break;
+      case 1:
+        s.forward_secs = s.forward_secs == UINT16_MAX
+                           ? (dir < 0 ? FM7_MAX_STEP_SECS : UINT16_MAX)
+                           : adjustStepValue(s.forward_secs, delta, 0, FM7_MAX_STEP_SECS);
+        break;
+      case 2:
+        s.reverse_secs = adjustStepValue(s.reverse_secs, delta, 0, FM7_MAX_STEP_SECS);
+        break;
+      case 3:
+        s.stop_secs = adjustStepValue(s.stop_secs, delta, FM7_MIN_STOP_SECS, FM7_MAX_STEP_SECS);
+        break;
+    }
+    return;
+  }
   switch (row) {
-    case 0: s.fill = !s.fill; break;
-    case 1: s.drain = !s.drain; break;
-    case 2: { int v = s.chem + dir; s.chem = v < 0 ? 0 : (v > 4 ? 4 : v); } break;
-    case 3: s.end_type = (s.end_type == END_TIME) ? END_LEVEL : END_TIME; break;
-    case 4:
+    case 0: s.fill ^= FILL_COLD; break;
+    case 1: s.fill ^= FILL_HOT; break;
+    case 2: s.drain = !s.drain; break;
+    case 3: { int v = s.chem + dir; s.chem = v < 0 ? 0 : (v > 4 ? 4 : v); } break;
+    case 4: s.end_type = (s.end_type == END_TIME) ? END_LEVEL : END_TIME; break;
+    case 5:
       if (s.end_type == END_TIME) {
-        int v = s.secs + dir * 5; s.secs = v < 5 ? 5 : (v > 240 ? 240 : v);
+        s.secs = adjustStepValue(s.secs, dir * multiplier, 1, FM7_MAX_STEP_SECS);
       } else {
-        int v = s.level_cm + dir; s.level_cm = v < 0 ? 0 : (v > 30 ? 30 : v);
+        s.level_cm = adjustStepValue(s.level_cm, dir * multiplier, 0, 30);
       }
       break;
-    case 5: { int v = s.rpm + dir * 25; s.rpm = v < 0 ? 0 : (v > 1000 ? 1000 : v); } break;
   }
 }
 
@@ -1531,6 +1596,7 @@ static int hitTest(int x, int y) {
       if (R_C_SNEXT.contains(x, y)) return ID_STEP_NEXT;
       if (R_C_SADD.contains(x, y)) return ID_STEP_ADD;
       if (R_C_SDEL.contains(x, y)) return ID_STEP_DEL;
+      if (R_C_PARAM_PAGE.contains(x, y)) return ID_STEP_PARAM_PAGE;
       Fm7CycleDef &c = g_fm7Cycles[editCycleIdx];
       for (uint8_t i = 0; i < c.step_count; i++)
         if (cycStepRow(i).contains(x, y))
@@ -1538,7 +1604,7 @@ static int hitTest(int x, int y) {
       for (uint8_t i = 0; i < c.step_count; i++)
         if (Rect{16 + i * 78, 132, 72, 34}.contains(x, y))
           return ID_STEP_TAB_BASE + i;
-      for (int i = 0; i < 6; i++) {
+      for (int i = 0; i < (cycleParamPage == 0 ? 6 : 4); i++) {
         Rect r = cycRow(i);
         if (rowMinus(r).contains(x, y)) return ID_SP_BASE + i * 2;
         if (rowPlus(r).contains(x, y)) return ID_SP_BASE + i * 2 + 1;
@@ -1607,10 +1673,11 @@ static bool repeatable(int id) {
   return id == ID_PREV || id == ID_NEXT ||
          id == ID_SET_BASE || id == ID_SET_BASE + 1 ||       // brightness
          id == ID_SCROLL_UP || id == ID_SCROLL_DN ||
-         (id >= ID_SP_BASE + 8 && id <= ID_SP_BASE + 11);    // end value, rpm
+         (id >= ID_SP_BASE && id < ID_SP_BASE + 12 &&
+          (cycleParamPage == 1 || id >= ID_SP_BASE + 10));
 }
 
-static void activate(int id) {
+static void activate(int id, int multiplier = 1) {
   if (id < 0 || id >= ID_COUNT) return;
   btnLit[id] = 1.0f;
 
@@ -1781,6 +1848,7 @@ static void activate(int id) {
       if (p.count) {
         editCycleIdx = p.cycles[progSel] % kFm7CycleCount;
         editStep = 0;
+        cycleParamPage = 0;
         cycleEditorReturn = F_PROG;
         menuTarget = F_CYCLE;
       }
@@ -1839,6 +1907,7 @@ static void activate(int id) {
       if (g_fm7CycleCount > 0) {
         editCycleIdx = cycleLibSel;
         editStep = 0;
+        cycleParamPage = 0;
         cycleEditorReturn = F_CYCLES;
         menuTarget = F_CYCLE;
       }
@@ -1847,6 +1916,9 @@ static void activate(int id) {
     case ID_STEP_PREV: if (editStep > 0) editStep--; break;
     case ID_STEP_NEXT:
       if (editStep < g_fm7Cycles[editCycleIdx].step_count - 1) editStep++;
+      break;
+    case ID_STEP_PARAM_PAGE:
+      cycleParamPage = 1 - cycleParamPage;
       break;
     case ID_STEP_ADD: {
       Fm7CycleDef &c = g_fm7Cycles[editCycleIdx % kFm7CycleCount];
@@ -1916,7 +1988,7 @@ static void activate(int id) {
         if (idx < g_fm7Programs[editProg].count) progSel = idx;
       } else if (id >= ID_SP_BASE && id < ID_SP_BASE + 12) {
         int rel = id - ID_SP_BASE;
-        editStepParam(rel / 2, (rel & 1) ? +1 : -1);
+        editStepParam(rel / 2, (rel & 1) ? +1 : -1, multiplier);
       } else if (id >= ID_SET_BASE && id < ID_SET_BASE + 6) {
         int rel = id - ID_SET_BASE;
         editSettings(rel / 2, (rel & 1) ? +1 : -1);
@@ -1956,7 +2028,8 @@ static void pollTouch() {
   } else if (down && heldId >= 0 && repeatable(heldId)) {
     if (now - pressMs > 450 && now - lastRepeat > 140) {
       if (hitTest(tx, ty) == heldId) {
-        activate(heldId);
+        const uint32_t held = now - pressMs;
+        activate(heldId, held > 4000 ? 20 : held > 2000 ? 5 : 1);
         displayDirty = true;
         lastRepeat = now;
       }
